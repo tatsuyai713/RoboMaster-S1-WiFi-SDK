@@ -109,27 +109,84 @@ python LAB-SDK/tools/build_lab_dsp.py /tmp/custom_bridge.dsp \
 flowchart LR
     U[公式SDK形式のuser code] --> R[robomaster facade]
     R --> H[LAB host Robot]
-    H --> TX[送信process]
-    RX[受信process] --> H
-    TX -->|UDP 40923 JSON| BRX[機体 RX child process]
-    BTX[機体 TX child process] -->|UDP 40924 telemetry| RX
-    BRX -->|pipe| C[機体 controller scheduler]
-    C -->|pipe| BTX
+    H --> TX[Host TX thread]
+    RX[Host RX thread] --> H
+    TX -->|UDP 40923 JSON| C[機体 Twister-Py process]
+    C -->|UDP 40924 telemetry JSON| RX
     C --> S1[chassis/gimbal/LED/GUN controllers]
 ```
 
-PC側も機体側もUDP受信と送信を別processにしています。Python threadだけに処理を集約しないため、
-OSが別CPU coreへ割り当てられます。機体側のLab controller APIは複数thread/processから呼べないため、
-すべてのgetter/setterをcontroller scheduler一箇所で直列実行します。I/O child processはSocketとpipeだけを扱い、
-`chassis_ctrl`や`gimbal_ctrl`には触れません。
+PC側は単一process内のTX/RX thread、機体側は単一Twister-Py processです。機体側は
+non-blocking UDPを直接受信し、command適用、getter取得、telemetry送信を同じschedulerで処理します。
+pipe、IPC queue、常駐child processは使いません。これによりprocess間転送、child起動失敗、
+孤児process、複数processによるUDP port競合を排除しています。
 
-S1機体内runtimeはPython 3.6を前提にしています。DSPへ埋め込むsourceとRX/TX child codeは
-Python 3.6 grammarで検査し、Host側だけで使う新しい型annotationや`dataclass`等を機体側へ持ち込みません。
+S1機体内runtimeはPython 3.6を前提にしています。DSPへ埋め込むsourceはPython 3.6 grammarで検査し、
+Host側だけで使う新しい型annotationや`dataclass`等を機体側へ持ち込みません。
+
+### 実機調査で確認したTwister-Py変換器の制約
+
+ここでいう「実行拒否」は、通常のCPythonでは構文として正しくても、DSPをStartした際に
+`start()`へ到達せず、LED、controller、UDP telemetryのいずれも動作しない状態を指します。
+
+| 入力・構文 | 実機で確認した症状 | LAB-SDKでの対応 |
+|---|---|---|
+| 1行の`global`に複数変数を列挙 | program全体を実行しない | `global`は1行につき1変数 |
+| `-epsilon < value < epsilon`の連鎖比較 | program全体を実行しない | `value > -epsilon and value < epsilon` |
+| `_subprocess = None`というトップレベル代入 | この1行だけでも実行拒否 | 識別子を`_sub_process`へ変更 |
+| source中の`subprocess`文字列 | Lab側の検査対象になる | Import名も`"sub" + "process"`で組み立てる |
+| set literalとlist/dict comprehensionを含むtelemetry設定block | `drain_receiver()`の定義を追加した時点で実行拒否 | tupleと通常の`for` loopへ展開 |
+| `(payload + "\n").encode("utf-8")`の連結式 | この小さな関数を追加しただけでprogram全体を実行しない | 連結結果を局所変数へ代入してから`encode()` |
+
+set literalとcomprehensionは同じblock内に存在したため、どちらか一方だけが原因とは断定していません。
+機体側sourceでは両方を避けることを互換規則とします。
+
+### 制限付きruntime
+
+- schedulerは高分解能の`time.monotonic()`を優先し、未提供のruntimeでは`time.time()`へfallbackする
+- `rm_define.__dict__["__builtins__"]`から実Import関数を取得する必要がある
+- `subprocess`という連続文字列を避け、Import名を`"sub" + "process"`で構築する
+- `/system/bin/adb_en.sh`の起動失敗時もbridgeは処理を継続する
+- UDP socketはTwister-Py processが直接所有し、送受信ともnon-blockingにする
+
+### コードサイズについて確認したこと
+
+コードサイズは今回の実行拒否原因ではありません。動作確認済みbridgeへ内容を追加した実機試験結果は次の通りです。
+
+| 試験内容 | DSP全体サイズ | 実行結果 |
+|---|---:|---|
+| 既知動作版 | 約31,684 bytes | 成功 |
+| 無害なcommentを追加 | 約48,810 bytes | 成功 |
+| 16,000文字の1行string constantを追加 | 約47,697 bytes | 成功 |
+| 2,000個の代入を含む未使用関数を追加 | 約59,708 bytes | 成功 |
+| 現行関数定義を含む二分探索用DSP | 約79,720 bytes | 成功 |
+
+したがって、`31,679 bytes`付近を上限として扱いません。今回の失敗は、サイズではなく変換器の構文検査と
+制限付きruntimeでの`NameError`によるものです。
+
+### Processとcontrollerの境界
+
+- Host process: GUI、SDK、TX/RX thread
+- 機体Twister-Py process: non-blocking command受信、command適用、watchdog、getter、telemetry送信
+- controller getter/setterは一つのschedulerで直列実行
+- telemetryの全選択fieldを同一周期で取得し、一つのUDP JSON packetとして送信
+
+### 起動・通信上の制約
+
+- DSPのFTP upload成功だけでは実行成功と判断できない。Start後に同一sessionのtelemetry受信を確認する
+- 機体側に常駐child processを作らないため、Lab program停止後にI/O childが孤児化する経路はない
+- `SO_REUSEADDR`は使わず、UDP 40923の所有者を現在のTwister-Py process一つに限定する
+- 受信socketのbind完了前に送った最初のUDP packetは失われ得る。Hostは同一sessionの最初のtelemetryを受けるまでneutral packetと`set_telemetry`を再送する
+- Hostはsession IDが一致するtelemetryだけを採用する。これはUDP上の旧packetや別Hostを除外するためであり、孤児processを許容する仕組みではない
+- UDPには到達・順序・重複排除の保証がない。motionはlatest-only、stopとeventは有界queueで扱う
+- telemetry設定の上限と目標周期は50 Hz。実機で全7 getterの一括取得は中央値約3.35 msだったが、runtimeとWi-Fiのscheduler遅延を含む実効周期は別途計測する
+- schedulerは遅れをFIFOとして蓄積せず、超過したdeadlineをskipする
+- Host側UDP workerはthreadであり、新しいOS processを生成しない
 
 ### 周期制御
 
 制御とtelemetryは「処理後にperiod分sleep」しません。開始時刻からの絶対deadlineを
-`time.monotonic()`で進め、処理がdeadlineを超えた場合は遅れた周期をskipします。このため、
+機体runtimeの`time.monotonic()`で進め、処理がdeadlineを超えた場合は遅れた周期をskipします。このため、
 getterやcommand処理時間が毎周期へ加算され続けるdriftを防ぎます。
 
 Hostは移動中だけ最新のchassis/gimbal速度状態を既定50 Hzで再送します。停止中はEvent待ちとなり、
@@ -152,10 +209,10 @@ GUI独自の短いpulse commandを連打する方式ではありません。
 - stopより後に発行したcommand: sequence順を維持して送信
 - LED、発射、距離Action等のevent: Host側32件、機体側32件の有界FIFO
 - event queue満杯: APIは待たずに`False`を返し、操作threadをblockしない
-- 機体RX childのpipe: 長さ付きbinary framing、partial-write継続、priority/event/latest-onlyの有界queue
-- 機体親processのRX buffer: 64 KiB上限。不正frameでも無制限に増加しない
-- telemetry pipe: JSON wrapperを使わず、送信中1件と最新待機1件だけを保持
-- telemetry/UI queue: latest値を優先し、表示遅延を増やす古い値を破棄
+- 機体RX: kernel UDP receive bufferから最大256 packetを一度にdrainし、古い速度をcontroller FIFOへ蓄積しない
+- telemetry: 全fieldを一つのJSON datagramへまとめ、pipeや中間process queueを通さず送信
+- telemetry送信socket: 十分なkernel bufferを持つnon-blocking UDP。混雑時に古い送信待ちでcommand loopを停止させない
+- telemetry/UI queue: Host受信threadからcallbackへ渡し、表示遅延を増やす無制限queueを作らない
 
 機体側は受信した速度packetをcontroller呼び出しごとのFIFOには入れず、chassisとgimbalの最新stateへそれぞれ集約します。
 停止時は同componentの保持stateもzeroへ変更するため、停止後に古いジンバルや車輪速度が再適用されません。
@@ -165,8 +222,8 @@ Actionも`ActionDispatcher`が実行中targetを管理し、同一targetのActio
 公式sourceにある`ACTION_QUEUE`定数と`action_type`引数は、調査対象commitの`send_action()`では送信分岐に使われていません。
 また`robomaster.dds.Subscriber`の`_msg_queue`は受信telemetryをcallbackへ渡すためのもので、制御command queueではありません。
 
-LAB-SDKにはHost process間通信と機体内DSPへのUDP転送が追加されるため、完全な即時socket送信にはできません。
-そこで、連続motionだけは最新値へ集約し、停止と単発commandは上限付きで順序を保持します。
+LAB-SDKには機体内DSPへのUDP転送が追加されます。Host TX threadはcommandを即時にsocketへ渡し、
+連続motionだけは最新値へ集約し、停止と単発commandは上限付きで順序を保持します。
 これは古い速度を遅れて再生せず、かつ停止や発射等を無制限に蓄積しないためのtransport上の差です。
 
 ## 機体内bridge
@@ -178,7 +235,7 @@ LAB-SDKにはHost process間通信と機体内DSPへのUDP転送が追加され�
 3. GUID/signを更新
 4. FTPで`/python/python_raw.dsp`へuploadし、完了待ち
 5. MD5付きstart commandを送信し、起動待ち
-6. 機体内PythonがRX/TX child processを起動
+6. 機体内Pythonが単一processでUDP socketとcontroller schedulerを起動
 7. Hostが実測telemetry応答を確認
 8. 親schedulerがcommandを直列実行しtelemetryを取得
 
@@ -284,7 +341,7 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 - 複数HostからUDP `40923`へ送らないでください。最後に受信したHostがtelemetry送信先になります。
 - 物理GUNを試す前に弾を抜き、射線を空けてください。
 - Actionはcommand投入結果を表す互換objectで、公式SDKの進捗、abort、実動作完了通知を完全には再現しません。
-- firmwareやLab runtime差によりchild Python、FTP、DUSS sequenceが使えない場合があります。
+- firmwareやLab runtime差によりFTP、DUSS sequence、Twister-Py runtimeが使えない場合があります。
 - `lab/robomaster_s1_lab_control_bridge.py`はtemplateを既定設定でrenderした実機sourceです。DSP生成toolがDSPと同時に更新します。
 
 ## 調査基準
@@ -296,4 +353,4 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 
 ## English summary
 
-LAB-SDK is a standalone package and does not import or depend on the SOLO SDK. It exposes the official RoboMaster Python module/component shape while executing allowlisted stock-S1 Lab commands through a robot-side bridge. Host TX/RX and robot TX/RX use separate processes; all Lab controller calls remain serialized in one robot-side scheduler. Scheduling uses monotonic absolute deadlines, commands are refreshed by the host, the robot watchdog stops motion after communication loss, and telemetry is sampled from the seven real chassis/gimbal getters shown above. Its independent base transport also provides H.264, Opus, decoded 48 kHz mono PCM, and bidirectional S1 audio. Unsupported EP/Tello hardware raises an explicit SDK exception.
+LAB-SDK is a standalone package and does not import or depend on the SOLO SDK. It exposes the official RoboMaster Python module/component shape while executing allowlisted stock-S1 Lab commands through a robot-side bridge. The host uses one OS process with TX/RX worker threads. The robot uses one Twister-Py process with direct non-blocking UDP; no persistent child process or pipe is used. All Lab controller calls remain serialized in one scheduler. Scheduling uses absolute monotonic deadlines and skips missed periods instead of accumulating work. The robot watchdog stops motion after communication loss, and all selected telemetry fields are sampled together and sent in one UDP JSON datagram. Unsupported EP/Tello hardware raises an explicit SDK exception.

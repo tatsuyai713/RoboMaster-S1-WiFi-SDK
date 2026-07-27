@@ -25,4 +25,4 @@ where = ["."]
 include = ["robomaster*", "robomaster_lab_sdk*"]
 
 [tool.setuptools.package-data]
-robomaster_lab_sdk = ["templates/*.dsp"]
+robomaster_lab_sdk = ["templates/*.dsp", "templates/*.py"]

@@ -72,6 +72,8 @@ class Robot:
         self._command_stop = threading.Event()
         self._command_wake = threading.Event()
         self._command_thread: threading.Thread | None = None
+        self._lab_keepalive_stop = threading.Event()
+        self._lab_keepalive_thread: threading.Thread | None = None
         self._telemetry_requests: dict[str, tuple[set[str], int]] = {}
         self._telemetry_cache: dict[str, object] = {}
         self._last_dsp_md5 = ""
@@ -215,6 +217,7 @@ class Robot:
         return self.base.play_audio(filename)
 
     def close(self) -> None:
+        self._stop_lab_keepalive()
         self.stop_command_stream()
         try:
             self.bridge.close()
@@ -267,6 +270,7 @@ class Robot:
                     print(f"[lab-callback] {event} failed: {exc}")
 
     def enter_lab(self) -> None:
+        self._stop_lab_keepalive()
         self.base.reset_control_state()
         self.base.send_duss(0x02, 0x09, 0x00, 0x3F, 0x04, bytes.fromhex("020302"))
         self.base._next_mode_keepalive = float("inf")
@@ -283,6 +287,45 @@ class Robot:
         self.base.send_duss(0x02, 0x09, 0x40, 0x3F, 0x09, payload)
         time.sleep(0.02)
         self.base.send_duss(0x02, 0x09, 0x40, 0x3F, 0x57, b"")
+        self._start_lab_keepalive()
+
+    def _start_lab_keepalive(self) -> None:
+        if (
+            self._lab_keepalive_thread is not None
+            and self._lab_keepalive_thread.is_alive()
+        ):
+            return
+        self._lab_keepalive_stop.clear()
+        self._lab_keepalive_thread = threading.Thread(
+            target=self._lab_keepalive_loop,
+            name="robomaster-lab-keepalive",
+            daemon=True,
+        )
+        self._lab_keepalive_thread.start()
+
+    def _stop_lab_keepalive(self) -> None:
+        self._lab_keepalive_stop.set()
+        thread = self._lab_keepalive_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        self._lab_keepalive_thread = None
+
+    def _lab_keepalive_loop(self) -> None:
+        while not self._lab_keepalive_stop.wait(0.8):
+            if not self.connected:
+                return
+            try:
+                self.base.send_duss(
+                    0x02,
+                    0x09,
+                    0x00,
+                    0x3F,
+                    0x04,
+                    bytes.fromhex("020302"),
+                )
+            except Exception:
+                if not self.connected:
+                    return
 
     def send_lab_runtime_notify(self) -> None:
         self._send_lab_runtime_notify()
@@ -300,6 +343,7 @@ class Robot:
         self.base.send_duss(0x02, 0xA9, 0x40, 0x3F, 0xA2, b"\x01\x00" + bytes.fromhex(dsp_md5_hex))
 
     def stop_lab_program(self) -> None:
+        self._stop_lab_keepalive()
         self._stop_lab_program()
 
     def upload_lab_bridge(self) -> str:
@@ -354,6 +398,10 @@ class Robot:
             except Exception:
                 pass
             raise
+        if not self.bridge.arm():
+            self.bridge.close()
+            raise RuntimeError("Lab bridge could not arm the current Host session")
+        self.bridge.stop_robot()
         self._sync_telemetry_requests()
         self.start_command_stream()
 
@@ -434,20 +482,11 @@ class Robot:
         self._command_thread.start()
 
     def _command_loop(self) -> None:
-        period = self.config.control_period_sec
-        deadline = time.monotonic() + period
-        motion_active = False
         next_telemetry_sync = time.monotonic()
         while not self._command_stop.is_set():
             now = time.monotonic()
-            motion_timeout = max(0.0, deadline - now)
             telemetry_timeout = max(0.0, next_telemetry_sync - now)
-            timeout = (
-                min(motion_timeout, telemetry_timeout)
-                if motion_active
-                else telemetry_timeout
-            )
-            woke = self._command_wake.wait(timeout)
+            woke = self._command_wake.wait(telemetry_timeout)
             self._command_wake.clear()
             if self._command_stop.is_set():
                 break
@@ -457,7 +496,7 @@ class Robot:
                 next_telemetry_sync += 1.0
                 if next_telemetry_sync <= now:
                     next_telemetry_sync += int(now - next_telemetry_sync) + 1
-            if not woke and not motion_active:
+            if not woke:
                 continue
             with self._command_lock:
                 command = dict(self._command)
@@ -468,23 +507,6 @@ class Robot:
                     import traceback
 
                     traceback.print_exc()
-            motion_active = any(
-                abs(float(command.get(name, 0.0))) > 0.0
-                for name in (
-                    "x",
-                    "y",
-                    "z",
-                    "gimbal_pitch",
-                    "gimbal_yaw",
-                )
-            )
-            now = time.monotonic()
-            if woke or not motion_active:
-                deadline = now + period
-            else:
-                deadline += period
-                if deadline <= now:
-                    deadline += (int((now - deadline) / period) + 1) * period
 
     def stop_command_stream(self) -> None:
         self._command_stop.set()

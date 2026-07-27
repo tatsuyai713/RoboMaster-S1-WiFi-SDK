@@ -43,40 +43,73 @@ LAB_DIR = APP_DIR / "lab"
 DEFAULT_DSP_NAME = lab_gui.DEFAULT_DSP_NAME
 
 
-class VideoDecoder(threading.Thread):
-    def __init__(self, input_queue: queue.Queue[bytes | None], output_queue: queue.Queue[object]) -> None:
-        super().__init__(daemon=True)
-        self.input_queue = input_queue
-        self.output_queue = output_queue
-        self.stop_event = threading.Event()
-
-    def run(self) -> None:
-        if av is None or Image is None:
-            return
-        codec = av.CodecContext.create("h264", "r")
-        while not self.stop_event.is_set():
-            try:
-                chunk = self.input_queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if chunk is None:
-                break
-            try:
-                packets = codec.parse(chunk)
-                for packet in packets:
-                    for frame in codec.decode(packet):
-                        image = frame.to_image()
-                        while True:
+def video_decoder_process(
+    input_queue,
+    output_queue,
+    stop_event,
+) -> None:  # noqa: ANN001
+    if av is None or Image is None:
+        return
+    codec = av.CodecContext.create("h264", "r")
+    while not stop_event.is_set():
+        try:
+            chunk = input_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if chunk is None:
+            break
+        try:
+            for packet in codec.parse(chunk):
+                for frame in codec.decode(packet):
+                    image = frame.to_image().convert("RGB")
+                    item = (image.width, image.height, image.tobytes())
+                    while True:
+                        try:
+                            output_queue.put_nowait(item)
+                            break
+                        except queue.Full:
                             try:
-                                self.output_queue.put_nowait(image)
+                                output_queue.get_nowait()
+                            except queue.Empty:
                                 break
-                            except queue.Full:
-                                try:
-                                    self.output_queue.get_nowait()
-                                except queue.Empty:
-                                    break
-            except Exception:
-                continue
+        except Exception:
+            continue
+
+
+def telemetry_formatter_process(
+    input_queue,
+    output_queue,
+    stop_event,
+) -> None:  # noqa: ANN001
+    while not stop_event.is_set():
+        try:
+            item = input_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if item is None:
+            break
+        sequence, timestamp_ms, values = item
+        formatted = {}
+        for key, value in values.items():
+            if isinstance(value, float):
+                formatted[key] = f"{value:.3f}"
+            elif value is not None:
+                formatted[key] = str(value)
+        output_item = (
+            int(sequence),
+            int(timestamp_ms),
+            dict(values),
+            formatted,
+        )
+        while True:
+            try:
+                output_queue.put_nowait(output_item)
+                break
+            except queue.Full:
+                try:
+                    output_queue.get_nowait()
+                except queue.Empty:
+                    break
 
 
 class LabApp(tk.Tk):
@@ -88,19 +121,35 @@ class LabApp(tk.Tk):
         self.robot: lab_gui.Robot | None = None
         self.bridge: lab_gui.LabBridge | None = None
         self.control_job: str | None = None
+        self.telemetry_job: str | None = None
+        self.video_job: str | None = None
+        self.closing = False
         self.current_action = None
         self.current_action_group: str | None = None
         self.last_dsp_md5: str | None = None
         self.last_lab_guid: str | None = None
         self.last_lab_sign: str | None = None
         self.last_lab_guid_marker: int | None = None
-        # Keep raw H.264 buffering bounded and use the same decoded-frame
-        # capacity as DJI's LiveView implementation.  _poll_video drains this
-        # queue to the newest frame so a stalled UI does not replay old video.
-        self.video_in: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
-        self.video_out: queue.Queue[object] = queue.Queue(maxsize=64)
-        self.telemetry_queue: queue.Queue[object] = queue.Queue(maxsize=1)
-        self.video_decoder = VideoDecoder(self.video_in, self.video_out)
+        self.mp_context = mp.get_context("spawn")
+        self.video_stop = self.mp_context.Event()
+        self.video_in = self.mp_context.Queue(maxsize=2048)
+        self.video_out = self.mp_context.Queue(maxsize=2)
+        self.telemetry_stop = self.mp_context.Event()
+        self.telemetry_in = self.mp_context.Queue(maxsize=512)
+        self.telemetry_out = self.mp_context.Queue(maxsize=4)
+        self.telemetry_formatter = self.mp_context.Process(
+            target=telemetry_formatter_process,
+            args=(self.telemetry_in, self.telemetry_out, self.telemetry_stop),
+            name="robomaster-lab-telemetry-ui",
+            daemon=True,
+        )
+        self.telemetry_formatter.start()
+        self.video_decoder = self.mp_context.Process(
+            target=video_decoder_process,
+            args=(self.video_in, self.video_out, self.video_stop),
+            name="robomaster-lab-h264-decoder",
+            daemon=True,
+        )
         self.video_decoder.start()
         self.video_photo = None
 
@@ -133,8 +182,8 @@ class LabApp(tk.Tk):
 
         self._build_ui()
         self.bind_all("<ButtonRelease-1>", self._end_current_command, add="+")
-        self.after(15, self._poll_video)
-        self.after(20, self._poll_telemetry)
+        self.video_job = self.after(15, self._poll_video)
+        self.telemetry_job = self.after(5, self._poll_telemetry)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _build_ui(self) -> None:
@@ -239,9 +288,6 @@ class LabApp(tk.Tk):
         self.upload_status_var.set(f"File: {self.program_var.get()} not uploaded")
         self.status_var.set("Program changed. Upload before Start.")
 
-    def _selected_is_udp_bridge(self) -> bool:
-        return lab_gui.is_bridge_capable(self.program_var.get())
-
     def _build_control_panel(self, parent: ttk.Frame) -> ttk.LabelFrame:
         panel = ttk.LabelFrame(parent, text="Operation", padding=8)
         for col in range(3):
@@ -330,19 +376,6 @@ class LabApp(tk.Tk):
             self.robot_ip_var.set(values[0])
         self.status_var.set(f"Found {len(values)} robot(s)" if values else "No robot found")
 
-    def _make_bridge(self) -> lab_gui.LabBridge:
-        ip = self.robot_ip_var.get().strip()
-        if not ip:
-            raise RuntimeError("Robot IP is empty")
-        return lab_gui.LabBridge(
-            robot_ip=ip,
-            control_port=self.control_port_var.get(),
-            telemetry_port=self.telemetry_port_var.get(),
-            listen_ip=self.local_ip_var.get().strip() or "0.0.0.0",
-            debug=self.debug_var.get(),
-            require_session_id=self.program_var.get().strip().lower() == "robomaster_s1_lab_control_bridge.dsp",
-        )
-
     def upload_program(self) -> None:
         if self.robot is None or not self.robot.connected:
             messagebox.showerror("Upload", "Connect to the robot before uploading the Lab program")
@@ -367,19 +400,15 @@ class LabApp(tk.Tk):
         try:
             if self.robot is None or not self.robot.connected:
                 raise RuntimeError("Connect to the robot before uploading the Lab program")
-            selected_program = self.program_var.get().strip()
-            result = lab_gui.upload_program(self.robot, LAB_DIR, selected_program)
-            self.last_dsp_md5 = result.digest
-            self.last_lab_guid = result.guid
-            self.last_lab_sign = result.sign
-            self.last_lab_guid_marker = result.guid_marker
+            digest = self.robot.upload_lab_bridge()
+            self.last_dsp_md5 = digest
         except Exception as exc:
             self.after(0, lambda: messagebox.showerror("Upload", str(exc)))
             self.after(0, lambda: self.status_var.set("Upload failed"))
             return
         self.after(0, lambda: self.status_var.set("Lab program uploaded. Press Start."))
-        self.after(0, lambda: self.upload_status_var.set(f"File: python_raw.dsp ({result.title}), {result.byte_count} bytes, md5={result.digest}, {result.upload_time}"))
-        self.after(0, lambda: self.log(f"[upload] selected={result.selected_program} /python/python_raw.dsp title={result.title} bytes={result.byte_count} md5={result.digest} guid={result.guid} sign={result.sign} guid_marker=0x{result.guid_marker:02x}"))
+        self.after(0, lambda: self.upload_status_var.set(f"File: LAB-SDK bridge, md5={digest}"))
+        self.after(0, lambda: self.log(f"[upload] LAB-SDK Robot.upload_lab_bridge md5={digest}"))
 
     def start_lab_program(self) -> None:
         if self.robot is None or not self.robot.connected:
@@ -388,33 +417,28 @@ class LabApp(tk.Tk):
         if not self.last_dsp_md5:
             messagebox.showerror("Start", "Upload the Lab program before pressing Start")
             return
+        self.status_var.set("Starting LAB-SDK bridge...")
+        threading.Thread(target=self._start_lab_worker, daemon=True).start()
+
+    def _start_lab_worker(self) -> None:
         try:
-            self.robot.start_lab_program(self.last_dsp_md5)
-            if self.last_lab_guid and self.last_lab_sign:
-                time.sleep(0.02)
-                self.robot.send_lab_metadata(self.last_lab_guid, self.last_lab_sign, 0x52)
-                time.sleep(0.02)
-                self.robot.send_lab_runtime_notify()
+            if self.robot is None:
+                raise RuntimeError("Connect to the robot before starting the Lab program")
+            self.robot.start_lab_bridge()
+            self.bridge = self.robot.bridge
         except Exception as exc:
-            messagebox.showerror("Start", str(exc))
-            self.status_var.set("Start failed")
+            message = str(exc)
+            self.after(0, lambda: messagebox.showerror("Start", message))
+            self.after(0, lambda: self.status_var.set("Start failed"))
             return
-        if self._selected_is_udp_bridge():
-            self.status_var.set("Lab program started. Press Start Bridge.")
-        else:
-            self.status_var.set(f"Lab program started: {self.program_var.get()}")
-        self.log(f"[lab] start command sent: selected={self.program_var.get()} cmd=0x3f/0xa2 payload=0100{self.last_dsp_md5}")
+        self.after(0, lambda: self.status_var.set("LAB-SDK bridge started. Press Start Bridge."))
+        self.after(0, lambda: self.log("[lab] LAB-SDK Robot.start_lab_bridge completed"))
 
     def stop_lab_program(self) -> None:
         if self.robot is None or not self.robot.connected:
             messagebox.showerror("Stop", "Connect to the robot before stopping the Lab program")
             return
         try:
-            if self.last_lab_guid and self.last_lab_sign:
-                self.robot.send_lab_metadata(self.last_lab_guid, self.last_lab_sign, 0x05)
-                time.sleep(0.02)
-                self.robot.send_lab_runtime_notify()
-                time.sleep(0.02)
             self.robot.stop_lab_program()
         except Exception as exc:
             messagebox.showerror("Stop", str(exc))
@@ -438,6 +462,7 @@ class LabApp(tk.Tk):
                 debug=self.debug_var.get(),
             )
             lab_robot.on("video", self.on_h264)
+            lab_robot.on("telemetry", self.queue_telemetry)
             lab_robot.initialize(auto_lab=False)
             self.robot = lab_robot
             if lab_robot.robot_ip:
@@ -460,26 +485,16 @@ class LabApp(tk.Tk):
 
     def start_bridge(self) -> None:
         try:
-            if self.robot is not None:
-                try:
-                    self.robot.stop_command_stream()
-                except Exception as exc:
-                    self.log(f"[bridge] previous command stream stop error: {exc}")
-            if self.bridge is not None:
-                self.bridge.close()
-            self.bridge = self._make_bridge()
+            if self.robot is None:
+                raise RuntimeError("Connect to the robot before starting the bridge")
+            self.bridge = self.robot.bridge
+            if self.bridge.last_telemetry is None:
+                raise RuntimeError("LAB-SDK bridge has not received telemetry")
             self.current_action = None
             self.current_action_group = None
             if self.control_job is not None:
                 self.after_cancel(self.control_job)
                 self.control_job = None
-            self.bridge.on_telemetry(self.queue_telemetry)
-            self.bridge.start()
-            if self.robot is not None:
-                self.robot.bridge = self.bridge
-                self.robot.chassis.stop()
-                self.robot.gimbal.stop()
-                self.robot.start_command_stream()
         except Exception as exc:
             messagebox.showerror("Start Bridge", str(exc))
             self.status_var.set("Bridge stopped")
@@ -487,7 +502,10 @@ class LabApp(tk.Tk):
         self.status_var.set("Host bridge running")
         self.log(
             f"[bridge] host UDP tx -> {self.robot_ip_var.get().strip()}:{self.control_port_var.get()} "
-            f"rx=0.0.0.0:{self.telemetry_port_var.get()}"
+            f"rx=0.0.0.0:{self.telemetry_port_var.get()} "
+            f"pids={self.bridge.worker_pids} "
+            f"telemetry_pid={self.telemetry_formatter.pid} "
+            f"video_pid={self.video_decoder.pid}"
         )
 
     def stop_bridge(self) -> None:
@@ -589,54 +607,65 @@ class LabApp(tk.Tk):
     def fire(self, gun_type: str = "physical") -> None:
         if self.robot is None or self.bridge is None:
             return
-        threading.Thread(target=self._fire_worker, args=(gun_type,), daemon=True).start()
-
-    def _fire_worker(self, gun_type: str = "physical") -> None:
         try:
             fire_type = blaster.INFRARED_FIRE if gun_type == "led" else blaster.WATER_FIRE
             self.robot.blaster.fire(fire_type=fire_type)
         except Exception as exc:
-            self.after(0, lambda: self.log(f"[fire] {exc}"))
+            self.log(f"[fire] {exc}")
 
     def queue_telemetry(self, value) -> None:  # noqa: ANN001
+        item = (
+            int(value.sequence),
+            int(value.timestamp_ms),
+            dict(value.values),
+        )
         try:
-            self.telemetry_queue.put_nowait(value)
+            self.telemetry_in.put_nowait(item)
         except queue.Full:
             try:
-                self.telemetry_queue.get_nowait()
+                self.telemetry_in.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self.telemetry_queue.put_nowait(value)
+                self.telemetry_in.put_nowait(item)
             except queue.Full:
                 pass
 
     def _poll_telemetry(self) -> None:
+        if self.closing:
+            return
         latest = None
         while True:
             try:
-                latest = self.telemetry_queue.get_nowait()
+                latest = self.telemetry_out.get_nowait()
             except queue.Empty:
                 break
         if latest is not None:
-            self.on_telemetry(latest)
-        self.after(20, self._poll_telemetry)
+            sequence, timestamp_ms, values, formatted = latest
+            telemetry = lab_gui.LabTelemetry(
+                sequence=sequence,
+                timestamp_ms=timestamp_ms,
+                values=values,
+            )
+            self.on_telemetry(telemetry, formatted)
+        self.telemetry_job = self.after(5, self._poll_telemetry)
 
-    def on_telemetry(self, value) -> None:  # noqa: ANN001
+    def on_telemetry(self, value, formatted=None) -> None:  # noqa: ANN001
         values = value.values
+        formatted = formatted or {}
         self.status_var.set(f"Telemetry received: seq={value.sequence}")
         for key, var in self.telemetry_vars.items():
             if key == "seq":
                 var.set(str(value.sequence))
             elif key == "time_ms":
                 var.set(str(value.timestamp_ms))
+            elif key in formatted:
+                var.set(formatted[key])
             else:
                 item = values.get(key)
                 if isinstance(item, float):
                     var.set(f"{item:.3f}")
-                elif item is None:
-                    var.set("-")
-                else:
+                elif item is not None:
                     var.set(str(item))
 
     def on_h264(self, payload: bytes) -> None:
@@ -653,13 +682,17 @@ class LabApp(tk.Tk):
                 pass
 
     def _poll_video(self) -> None:
-        frame = None
+        if self.closing:
+            return
+        frame_data = None
         while True:
             try:
-                frame = self.video_out.get_nowait()
+                frame_data = self.video_out.get_nowait()
             except queue.Empty:
                 break
-        if frame is not None and ImageTk is not None:
+        if frame_data is not None and Image is not None and ImageTk is not None:
+            width, height, pixels = frame_data
+            frame = Image.frombytes("RGB", (width, height), pixels)
             width, height = frame.size
             self.video_size_var.set(f"Stream {width}x{height}")
             max_width = max(1, self.video_label.winfo_width() - 8)
@@ -668,15 +701,51 @@ class LabApp(tk.Tk):
             image.thumbnail((max_width, max_height))
             self.video_photo = ImageTk.PhotoImage(image)
             self.video_label.configure(image=self.video_photo, text="")
-        self.after(15, self._poll_video)
+        self.video_job = self.after(15, self._poll_video)
 
     def on_close(self) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        for job in (self.telemetry_job, self.video_job, self.control_job):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
+        self.telemetry_job = None
+        self.video_job = None
+        self.control_job = None
         self.disconnect()
-        self.video_decoder.stop_event.set()
+        self.telemetry_stop.set()
+        try:
+            self.telemetry_in.put_nowait(None)
+        except queue.Full:
+            pass
+        self.telemetry_formatter.join(timeout=2.0)
+        if self.telemetry_formatter.is_alive():
+            self.telemetry_formatter.terminate()
+            self.telemetry_formatter.join(timeout=1.0)
+        self.video_stop.set()
         try:
             self.video_in.put_nowait(None)
         except queue.Full:
             pass
+        self.video_decoder.join(timeout=2.0)
+        if self.video_decoder.is_alive():
+            self.video_decoder.terminate()
+            self.video_decoder.join(timeout=1.0)
+        for process_queue in (
+            self.telemetry_in,
+            self.telemetry_out,
+            self.video_in,
+            self.video_out,
+        ):
+            try:
+                process_queue.close()
+                process_queue.join_thread()
+            except Exception:
+                pass
         self.destroy()
 
 

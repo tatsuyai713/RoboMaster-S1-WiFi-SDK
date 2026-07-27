@@ -7,6 +7,7 @@ import time
 from .base import DiscoveredRobot, discover_robots
 from .bridge import DEFAULT_CONTROL_PORT, DEFAULT_TELEMETRY_PORT, LabBridge, LabTelemetry
 from .program import (
+    build_lab_bridge_dsp,
     lab_metadata_markers_for_dsp,
     parse_lab_dsp_metadata,
     replace_lab_dsp_python_code,
@@ -69,9 +70,13 @@ def load_lab_program(lab_dir: Path, program_name: str) -> tuple[str | bytes, str
         paired_python_path = dsp_path.with_suffix(".py")
         if selected_program.lower() == "robomaster_s1_lab_control_bridge.dsp" and paired_python_path.exists():
             bridge_python = paired_python_path.read_text(encoding="utf-8")
+            dsp, _identity = build_lab_bridge_dsp(python_code=bridge_python)
         else:
             bridge_python = dsp.decode("utf-8") if dsp_path.suffix.lower() == ".py" else extract_python_code(dsp)
-        dsp = replace_lab_dsp_python_code(reference_path.read_bytes(), bridge_python)
+            dsp = replace_lab_dsp_python_code(
+                reference_path.read_bytes(),
+                bridge_python,
+            )
     guid, sign, title = parse_lab_dsp_metadata(dsp)
     full_marker, guid_marker = lab_metadata_markers_for_dsp(dsp)
     byte_count = len(dsp.encode("utf-8") if isinstance(dsp, str) else dsp)

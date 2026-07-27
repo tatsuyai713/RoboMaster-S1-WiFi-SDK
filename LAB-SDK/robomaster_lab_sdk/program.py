@@ -92,7 +92,7 @@ def lab_metadata_markers_for_dsp(dsp: str | bytes) -> tuple[int, int]:
     return 0x51, lab_guid_marker_for_metadata(guid, sign, title)
 
 
-def render_bridge_python(config: LabSdkConfig = DEFAULT_CONFIG) -> str:
+def render_bridge_payload_python(config: LabSdkConfig = DEFAULT_CONFIG) -> str:
     text = load_bridge_python()
     replacements = {
         "__COMMAND_PORT__": str(int(config.control_port)),
@@ -112,12 +112,15 @@ def render_bridge_python(config: LabSdkConfig = DEFAULT_CONFIG) -> str:
     return text
 
 
+def render_bridge_python(config: LabSdkConfig = DEFAULT_CONFIG) -> str:
+    return render_bridge_payload_python(config)
+
+
 def build_lab_bridge_dsp(python_code: str | None = None, config: LabSdkConfig = DEFAULT_CONFIG) -> tuple[str, LabProgramIdentity]:
     template_path = Path(__file__).resolve().parent / "templates" / "extracted_lab_twister_py.dsp"
     if python_code is None:
         python_code = render_bridge_python(config)
     dsp = replace_lab_dsp_python_code(template_path.read_text(encoding="utf-8"), python_code)
-    dsp = rewrite_lab_dsp_identity(dsp)
     guid, sign, title = parse_lab_dsp_metadata(dsp)
     full_marker, guid_marker = lab_metadata_markers_for_dsp(dsp)
     return dsp, LabProgramIdentity(guid, sign, title, full_marker, guid_marker)
