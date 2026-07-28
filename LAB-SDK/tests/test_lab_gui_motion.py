@@ -22,6 +22,19 @@ class _Robot:
     def __init__(self) -> None:
         self.chassis = _Component()
         self.gimbal = _Component()
+        self.connected = True
+        self.exit_lab_count = 0
+        self.start_lab_program_count = 0
+        self.stop_lab_bridge_count = 0
+
+    def exit_lab(self) -> None:
+        self.exit_lab_count += 1
+
+    def start_lab_program(self) -> None:
+        self.start_lab_program_count += 1
+
+    def stop_lab_bridge(self) -> None:
+        self.stop_lab_bridge_count += 1
 
 
 class LabGuiMotionTests(unittest.TestCase):
@@ -91,6 +104,21 @@ class LabGuiMotionTests(unittest.TestCase):
         )
         self.assertEqual(app.robot.gimbal.stop_count, 0)
         self.assertEqual(app.robot.chassis.stop_count, 0)
+
+    def test_exit_lab_does_not_stop_host_bridge(self) -> None:
+        app = self.make_app()
+        bridge = app.bridge
+        app.after = lambda _delay, callback: callback()
+        app.lab_exiting = True
+        app.program_running = True
+        app.status_var = type("_Var", (), {"set": lambda self, value: None})()
+        app.log = lambda _message: None
+
+        app._exit_lab_worker()
+
+        self.assertEqual(app.robot.exit_lab_count, 1)
+        self.assertEqual(app.robot.stop_lab_bridge_count, 0)
+        self.assertIs(app.bridge, bridge)
 
 
 if __name__ == "__main__":

@@ -76,6 +76,7 @@ class Robot:
         self._last_sign = ""
         self._last_full_marker = 0
         self._last_guid_marker = 0
+        self._lab_program_registered = False
         self._base_events_bound = False
 
         from .chassis import Chassis
@@ -212,12 +213,7 @@ class Robot:
         self._stop_lab_keepalive()
         self.stop_lab_bridge()
         try:
-            if self._last_guid and self._last_sign:
-                self._send_lab_metadata(self._last_guid, self._last_sign, 0x05)
-                time.sleep(0.02)
-                self._send_lab_runtime_notify()
-                time.sleep(0.02)
-            self._stop_lab_program()
+            self.exit_lab()
         except Exception:
             pass
         self.base.close()
@@ -262,7 +258,8 @@ class Robot:
         self.base.reset_control_state()
         self.base.send_duss(0x02, 0x09, 0x00, 0x3F, 0x04, bytes.fromhex("020302"))
         self.base._next_mode_keepalive = float("inf")
-        time.sleep(0.02)
+        self._start_lab_keepalive()
+        time.sleep(self.config.lab_mode_settle_sec)
         payload = bytes.fromhex(
             "05000000"
             "ea03000000000000"
@@ -273,9 +270,8 @@ class Robot:
             "0000000000000000"
         )
         self.base.send_duss(0x02, 0x09, 0x40, 0x3F, 0x09, payload)
-        time.sleep(0.02)
+        time.sleep(self.config.lab_mode_settle_sec)
         self.base.send_duss(0x02, 0x09, 0x40, 0x3F, 0x57, b"")
-        self._start_lab_keepalive()
 
     def _start_lab_keepalive(self) -> None:
         if (
@@ -333,6 +329,10 @@ class Robot:
         if not self._last_dsp_md5:
             self.upload_lab_bridge()
         self._stop_lab_keepalive()
+        if self._lab_program_registered:
+            self.base.send_duss(0x02, 0xC9, 0x80, 0x3F, 0xAB, b"\x01")
+            time.sleep(self.config.program_start_settle_sec)
+            return
         self.base.send_duss(
             0x02,
             0xA9,
@@ -345,11 +345,49 @@ class Robot:
         self._send_lab_metadata(self._last_guid, self._last_sign, 0x52)
         time.sleep(0.02)
         self._send_lab_runtime_notify()
+        self._lab_program_registered = True
         time.sleep(self.config.program_start_settle_sec)
 
     def stop_lab_program(self) -> None:
+        if self._last_guid and self._last_sign:
+            marker = 0x55 if self._last_full_marker == 0x21 else 0x05
+            self._send_lab_metadata(self._last_guid, self._last_sign, marker)
+            time.sleep(0.052)
+        self.base.send_duss(0x42, 0xC9, 0x80, 0x3F, 0xBA, b"\x00")
+        self._start_lab_keepalive()
+
+    def exit_lab(self) -> None:
         self._stop_lab_keepalive()
-        self._stop_lab_program()
+        self.base.send_duss(
+            0x02,
+            0x09,
+            0x00,
+            0x3F,
+            0x04,
+            bytes.fromhex("000300"),
+        )
+        self.base.send_duss(
+            0x02,
+            0x09,
+            0x40,
+            0x3F,
+            0x77,
+            bytes.fromhex("010300"),
+        )
+        time.sleep(0.065)
+        self.base.send_control_payload(bytes.fromhex("0000042000010840000210"))
+        time.sleep(0.028)
+        self.base.send_duss(
+            0x02,
+            0x09,
+            0x00,
+            0x3F,
+            0x04,
+            bytes.fromhex("000300"),
+        )
+        self.base.reset_control_state()
+        self.base._solo = False
+        self.base._next_mode_keepalive = 0.0
 
     def upload_lab_bridge(self) -> str:
         dsp, identity = build_lab_bridge_dsp(config=self.config)
@@ -357,17 +395,16 @@ class Robot:
         self._last_sign = identity.sign
         self._last_full_marker = identity.full_marker
         self._last_guid_marker = identity.guid_marker
+        self._lab_program_registered = False
         upload_size = len(dsp.encode("utf-8"))
-        if identity.full_marker == 0x21:
-            self.base.send_duss(0x02, 0x09, 0x40, 0x3F, 0x4C, b"\x00")
-            time.sleep(0.02)
+        self.base.send_duss(0x02, 0x09, 0x40, 0x3F, 0x4C, b"\x00")
+        time.sleep(0.02)
         self._send_lab_metadata(identity.guid, identity.sign, identity.full_marker)
         time.sleep(0.02)
         self._send_lab_guid_metadata(identity.guid, identity.guid_marker)
         time.sleep(0.02)
-        if identity.full_marker == 0x21:
-            self._send_lab_upload_size(upload_size)
-            time.sleep(0.02)
+        self._send_lab_upload_size(upload_size)
+        time.sleep(0.02)
         deadline = time.monotonic() + self.config.upload_retry_timeout_sec
         while True:
             try:
@@ -382,6 +419,7 @@ class Robot:
                         max(0.0, deadline - time.monotonic()),
                     )
                 )
+        time.sleep(self.config.upload_settle_sec)
         return self._last_dsp_md5
 
     def start_lab_bridge(self) -> None:

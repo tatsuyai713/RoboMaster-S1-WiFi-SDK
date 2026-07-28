@@ -404,8 +404,11 @@ def main() -> int:
         "sample_gimbal_ms",
         "sample_total_ms",
         "telemetry_loop_ms",
+        "telemetry_decay_ms",
+        "telemetry_decay_lock_ms",
         "telemetry_build_ms",
         "telemetry_send_ms",
+        "telemetry_packet_bytes",
     )
     timing_max = {
         key: max(

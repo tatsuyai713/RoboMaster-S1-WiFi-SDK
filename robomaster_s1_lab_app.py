@@ -91,6 +91,7 @@ class LabApp(tk.Tk):
         self.connecting = False
         self.program_starting = False
         self.program_running = False
+        self.lab_exiting = False
         self.bridge_starting = False
         self.current_action = None
         self.current_action_group: str | None = None
@@ -193,7 +194,8 @@ class LabApp(tk.Tk):
         ttk.Button(top, text="Enter Lab", command=self.enter_lab).grid(row=3, column=2, sticky="ew", padx=3, pady=(6, 0))
         ttk.Button(top, text="Upload", command=self.upload_program).grid(row=3, column=3, sticky="ew", padx=3, pady=(6, 0))
         ttk.Button(top, text="Start", command=self.start_lab_program).grid(row=3, column=4, sticky="ew", padx=3, pady=(6, 0))
-        ttk.Button(top, text="Stop", command=self.stop_lab_program).grid(row=3, column=5, sticky="ew", padx=3, pady=(6, 0))
+        ttk.Button(top, text="Stop Program", command=self.stop_lab_program).grid(row=3, column=5, sticky="ew", padx=3, pady=(6, 0))
+        ttk.Button(top, text="Exit Lab", command=self.exit_lab).grid(row=3, column=6, sticky="ew", padx=3, pady=(6, 0))
         ttk.Button(top, text="Start Bridge", command=self.start_bridge).grid(row=4, column=0, sticky="ew", pady=(6, 0))
         ttk.Button(top, text="Stop Bridge", command=self.stop_bridge).grid(row=4, column=1, sticky="ew", padx=3, pady=(6, 0))
         ttk.Label(top, textvariable=self.upload_status_var).grid(row=4, column=2, columnspan=5, sticky="ew", padx=6, pady=(6, 0))
@@ -427,7 +429,46 @@ class LabApp(tk.Tk):
             return
         self.program_running = False
         self.status_var.set("Lab program stopped")
-        self.log("[lab] stop command sent: cmd=0x3f/0x04 payload=000300, cmd=0x3f/0x77 payload=010300")
+        self.log(
+            "[lab] program stop sent: DSP-specific stop metadata, "
+            "runtime cmd=0x3f/0xba payload=00"
+        )
+
+    def exit_lab(self) -> None:
+        if self.robot is None or not self.robot.connected:
+            messagebox.showerror("Exit Lab", "Connect to the robot before exiting Lab mode")
+            return
+        if self.lab_exiting:
+            return
+        self.lab_exiting = True
+        self.status_var.set("Exiting Lab mode...")
+        threading.Thread(target=self._exit_lab_worker, daemon=True).start()
+
+    def _exit_lab_worker(self) -> None:
+        try:
+            if self.robot is None:
+                raise RuntimeError("Robot is not connected")
+            self.robot.exit_lab()
+        except Exception as exc:
+            message = str(exc)
+            self.after(0, lambda: self._exit_lab_failed(message))
+            return
+        self.after(0, self._lab_exited)
+
+    def _lab_exited(self) -> None:
+        self.lab_exiting = False
+        self.program_running = False
+        self.status_var.set("Lab mode exited")
+        self.log(
+            "[lab] exit sequence sent: cmd=0x3f/0x04 payload=000300, "
+            "cmd=0x3f/0x77 payload=010300, neutral, "
+            "cmd=0x3f/0x04 payload=000300"
+        )
+
+    def _exit_lab_failed(self, message: str) -> None:
+        self.lab_exiting = False
+        messagebox.showerror("Exit Lab", message)
+        self.status_var.set("Exit Lab failed")
 
     def connect(self) -> None:
         if self.connecting or (self.robot is not None and self.robot.connected):

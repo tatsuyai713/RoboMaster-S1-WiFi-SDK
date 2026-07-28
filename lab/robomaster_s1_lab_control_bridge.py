@@ -648,8 +648,11 @@ def build_telemetry_text(sequence, time_ms, session_id, values, command_seq, com
         + ',"sample_gimbal_ms":' + str(values.get("sample_gimbal_ms", 0))
         + ',"sample_total_ms":' + str(values.get("sample_total_ms", 0))
         + ',"telemetry_loop_ms":' + str(values.get("telemetry_loop_ms", 0))
+        + ',"telemetry_decay_ms":' + str(values.get("telemetry_decay_ms", 0))
+        + ',"telemetry_decay_lock_ms":' + str(values.get("telemetry_decay_lock_ms", 0))
         + ',"telemetry_build_ms":' + str(values.get("telemetry_build_ms", 0))
         + ',"telemetry_send_ms":' + str(values.get("telemetry_send_ms", 0))
+        + ',"telemetry_packet_bytes":' + str(values.get("telemetry_packet_bytes", 0))
         + '}'
     )
 
@@ -781,6 +784,9 @@ def send_telemetry(state, tx, time_module):
             telemetry_values["telemetry_loop_ms"] = (loop_start - previous_loop_start) * 1000.0
         telemetry_values["telemetry_build_ms"] = state.get("telemetry_build_ms", 0)
         telemetry_values["telemetry_send_ms"] = state.get("telemetry_send_ms", 0)
+        telemetry_values["telemetry_decay_ms"] = state.get("telemetry_decay_ms", 0)
+        telemetry_values["telemetry_decay_lock_ms"] = state.get("telemetry_decay_lock_ms", 0)
+        telemetry_values["telemetry_packet_bytes"] = state.get("telemetry_packet_bytes", 0)
         state["telemetry_loop_start"] = loop_start
         build_start = time_module.time()
         sequence = state["sequence"]
@@ -801,9 +807,11 @@ def send_telemetry(state, tx, time_module):
         target = state["target"]
         state["sequence"] = sequence + 1
         state["telemetry_build_ms"] = (time_module.time() - build_start) * 1000.0
+        telemetry_payload = telemetry_text.encode("utf-8")
+        state["telemetry_packet_bytes"] = len(telemetry_payload)
         send_start = time_module.time()
         try:
-            tx.sendto(telemetry_text.encode("utf-8"), target)
+            tx.sendto(telemetry_payload, target)
         except Exception:
             pass
         state["telemetry_send_ms"] = (time_module.time() - send_start) * 1000.0
@@ -815,10 +823,13 @@ def send_telemetry(state, tx, time_module):
 
 
 def service_motion_decay(state, time_module):
+    service_start = time_module.time()
     state["main_loops"] = state["main_loops"] + 1
     state["main_stage"] = 1
     lock = state["incoming_lock"]
+    lock_start = time_module.time()
     lock.acquire()
+    lock_done = time_module.time()
     try:
         chassis_command = state["chassis_command"].copy()
         gimbal_command = state["gimbal_command"].copy()
@@ -880,6 +891,8 @@ def service_motion_decay(state, time_module):
             lock.release()
         state["command_event"].set()
     state["main_stage"] = 5
+    state["telemetry_decay_lock_ms"] = (lock_done - lock_start) * 1000.0
+    state["telemetry_decay_ms"] = (time_module.time() - service_start) * 1000.0
 
 
 def start():

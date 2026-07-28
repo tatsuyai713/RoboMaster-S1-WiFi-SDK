@@ -37,11 +37,14 @@ class LabBridgeTemplateTests(unittest.TestCase):
         )
         self.assertEqual(identity.sign, "aac5e619cd893cde")
 
-    def test_control_loop_does_not_call_blocking_telemetry_getters(self) -> None:
-        self.assertNotIn("gimbal_ctrl.get_axis_angle", self.source)
-        self.assertNotIn("chassis_ctrl.get_position_based_power_on", self.source)
-        self.assertNotIn("chassis_ctrl.get_attitude", self.source)
-        self.assertNotIn("chassis_ctrl.get_speed", self.source)
+    def test_command_thread_does_not_call_telemetry_getters(self) -> None:
+        function = self.source.split("def control_commands", 1)[1].split(
+            "def send_telemetry", 1
+        )[0]
+        self.assertNotIn("gimbal_ctrl.get_axis_angle", function)
+        self.assertNotIn("chassis_ctrl.get_position_based_power_on", function)
+        self.assertNotIn("chassis_ctrl.get_attitude", function)
+        self.assertNotIn("chassis_ctrl.get_speed", function)
 
     def test_telemetry_echoes_the_active_host_session(self) -> None:
         self.assertIn(
@@ -55,29 +58,32 @@ class LabBridgeTemplateTests(unittest.TestCase):
 
     def test_scheduler_uses_deadlines_without_sleeping(self) -> None:
         self.assertIn(
-            "next_tick_time += CONTROL_PERIOD_SEC",
+            "next_send_time += TELEMETRY_PERIOD_SEC",
             self.source,
         )
         self.assertNotIn("time_module.sleep(wait_time)", self.source)
 
-    def test_robot_bridge_uses_one_process_and_one_thread(self) -> None:
+    def test_robot_bridge_uses_one_process_with_io_threads(self) -> None:
         self.assertNotIn("start_io_processes", self.source)
         self.assertNotIn("receiver_child_code", self.source)
         self.assertNotIn('Popen(["/data/python_files/bin/python"', self.source)
-        self.assertNotIn('root_me("threading")', self.source)
-        self.assertNotIn("Thread(", self.source)
-        self.assertIn("rx.setblocking(False)", self.source)
+        self.assertIn('root_me("threading")', self.source)
+        self.assertEqual(self.source.count("start_new_thread("), 2)
+        self.assertIn("rx.setblocking(True)", self.source)
         self.assertIn(
-            "telemetry_values = read_telemetry_values(time_module)",
+            "telemetry_values = read_telemetry_values(time_module, state)",
             self.source,
         )
         self.assertIn("tx.sendto(", self.source)
 
-    def test_robot_receive_work_per_tick_is_bounded(self) -> None:
-        self.assertIn("while receive_count < 1:", self.source)
-        self.assertIn('state["pending_commands"].append(event_command)', self.source)
-        self.assertIn('state["pending_commands"].pop(0)', self.source)
-        self.assertIn("latest_motion = incoming", self.source)
+    def test_robot_receive_drain_is_bounded_and_motion_is_latest_only(self) -> None:
+        self.assertIn("while drain_count < 64:", self.source)
+        self.assertIn('state["incoming_events"].append(event_command)', self.source)
+        self.assertIn('state["incoming_events"].pop(0)', self.source)
+        self.assertIn(
+            'state["incoming_motion"] = (chassis_command, gimbal_command)',
+            self.source,
+        )
 
     def test_telemetry_getters_have_no_artificial_delay(self) -> None:
         function = self.source.split("def read_telemetry_values", 1)[1].split(

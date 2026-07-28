@@ -26,6 +26,25 @@ class _Base:
         self.calls.append("close")
         self.connected = False
 
+    def reset_control_state(self) -> None:
+        self.calls.append("reset")
+
+    def send_control_payload(self, payload) -> None:  # noqa: ANN001
+        self.calls.append(("control", bytes(payload).hex()))
+
+    def send_duss(self, sender, receiver, attr, cmdset, cmdid, payload) -> None:  # noqa: ANN001
+        self.calls.append(
+            (
+                "duss",
+                sender,
+                receiver,
+                attr,
+                cmdset,
+                cmdid,
+                bytes(payload).hex(),
+            )
+        )
+
 
 class _Bridge:
     def __init__(self, ready: bool = True) -> None:
@@ -102,6 +121,207 @@ class LabLifecycleTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             robot._wait_for_lab_bridge()
         self.assertEqual(robot.bridge.calls[-1], "close")
+
+    def test_enter_lab_uses_mode_setup_and_query_sequence(self) -> None:
+        calls = []
+        robot = Robot(config=zero_delay_config())
+        robot.base = _Base(calls)
+        robot._stop_lab_keepalive = lambda: calls.append("keepalive-stop")
+        robot._start_lab_keepalive = lambda: calls.append("keepalive-start")
+
+        with patch("robomaster_lab_sdk.robot.time.sleep"):
+            robot.enter_lab()
+
+        duss_commands = [
+            (item[4], item[5], item[6])
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "duss"
+        ]
+        self.assertEqual(
+            duss_commands,
+            [
+                (0x3F, 0x04, "020302"),
+                (
+                    0x3F,
+                    0x09,
+                    "05000000ea03000000000000ef0300000a000000"
+                    "f003000000000000f1030000b80b0000f2030000"
+                    "dc0500000000000000000000",
+                ),
+                (0x3F, 0x57, ""),
+            ],
+        )
+        self.assertEqual(calls[0], "keepalive-stop")
+        self.assertEqual(calls[1], "reset")
+        self.assertEqual(calls[3], "keepalive-start")
+        self.assertEqual(robot.base._next_mode_keepalive, float("inf"))
+
+    def test_upload_always_sends_prepare_metadata_and_size(self) -> None:
+        calls = []
+        robot = Robot(config=zero_delay_config())
+        robot.base = _Base(calls)
+        identity = SimpleNamespace(
+            guid="1" * 32,
+            sign="2" * 16,
+            full_marker=0x51,
+            guid_marker=0x9D,
+        )
+
+        with (
+            patch(
+                "robomaster_lab_sdk.robot.build_lab_bridge_dsp",
+                return_value=("abc", identity),
+            ),
+            patch(
+                "robomaster_lab_sdk.robot.upload_lab_dsp",
+                return_value="3" * 32,
+            ),
+            patch("robomaster_lab_sdk.robot.time.sleep"),
+        ):
+            digest = robot.upload_lab_bridge()
+
+        duss_commands = [
+            (item[4], item[5], item[6])
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "duss"
+        ]
+        self.assertEqual(
+            duss_commands,
+            [
+                (0x3F, 0x4C, "00"),
+                (0x3F, 0xA3, "51" + ("31" * 32) + ("32" * 16)),
+                (0x3F, 0xA3, "9d" + ("31" * 32) + "0000"),
+                (0x3F, 0xA1, "0100040003000000"),
+            ],
+        )
+        self.assertEqual(digest, "3" * 32)
+        self.assertFalse(robot._lab_program_registered)
+
+    def test_stop_lab_program_uses_restartable_duss_sequence(self) -> None:
+        calls = []
+        robot = Robot(config=zero_delay_config())
+        robot.base = _Base(calls)
+        robot._last_guid = "1" * 32
+        robot._last_sign = "2" * 16
+        robot._last_full_marker = 0x21
+        robot._stop_lab_keepalive = lambda: calls.append("keepalive-stop")
+        robot._start_lab_keepalive = lambda: calls.append("keepalive-start")
+
+        with patch("robomaster_lab_sdk.robot.time.sleep"):
+            robot.stop_lab_program()
+
+        duss_commands = [
+            (item[4], item[5], item[6])
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "duss"
+        ]
+        self.assertEqual(
+            duss_commands,
+            [
+                (0x3F, 0xA3, "55" + ("31" * 32) + ("32" * 16)),
+                (0x3F, 0xBA, "00"),
+            ],
+        )
+        self.assertFalse(robot._lab_program_registered)
+        self.assertEqual(calls[-1], "keepalive-start")
+
+    def test_start_after_stop_sends_only_runtime_start(self) -> None:
+        calls = []
+        robot = Robot(config=zero_delay_config())
+        robot.base = _Base(calls)
+        robot._last_dsp_md5 = "3" * 32
+        robot._lab_program_registered = True
+        robot._stop_lab_keepalive = lambda: calls.append("keepalive-stop")
+
+        with patch("robomaster_lab_sdk.robot.time.sleep"):
+            robot.start_lab_program()
+
+        duss_commands = [
+            (item[4], item[5], item[6])
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "duss"
+        ]
+        self.assertEqual(duss_commands, [(0x3F, 0xAB, "01")])
+        self.assertTrue(robot._lab_program_registered)
+
+    def test_start_after_exit_sends_only_runtime_start(self) -> None:
+        calls = []
+        robot = Robot(config=zero_delay_config())
+        robot.base = _Base(calls)
+        robot._last_dsp_md5 = "3" * 32
+        robot._lab_program_registered = True
+        robot._stop_lab_keepalive = lambda: calls.append("keepalive-stop")
+
+        with patch("robomaster_lab_sdk.robot.time.sleep"):
+            robot.start_lab_program()
+
+        duss_commands = [
+            (item[4], item[5], item[6])
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "duss"
+        ]
+        self.assertEqual(duss_commands, [(0x3F, 0xAB, "01")])
+
+    def test_exit_lab_uses_captured_windows_app_exit_sequence(self) -> None:
+        calls = []
+        robot = Robot(config=zero_delay_config())
+        robot.base = _Base(calls)
+        robot.base._solo = True
+        robot.base._next_mode_keepalive = float("inf")
+        robot._last_guid = "1" * 32
+        robot._last_sign = "2" * 16
+        robot._lab_program_registered = True
+        robot._stop_lab_keepalive = lambda: calls.append("keepalive-stop")
+
+        with patch("robomaster_lab_sdk.robot.time.sleep"):
+            robot.exit_lab()
+
+        duss_commands = [
+            (item[4], item[5], item[6])
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "duss"
+        ]
+        self.assertEqual(
+            duss_commands,
+            [
+                (0x3F, 0x04, "000300"),
+                (0x3F, 0x77, "010300"),
+                (0x3F, 0x04, "000300"),
+            ],
+        )
+        controls = [
+            item
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "control"
+        ]
+        self.assertEqual(
+            controls,
+            [("control", "0000042000010840000210")],
+        )
+        self.assertFalse(robot.base._solo)
+        self.assertEqual(robot.base._next_mode_keepalive, 0.0)
+        self.assertTrue(robot._lab_program_registered)
+        self.assertEqual(calls[-1], "reset")
+
+    def test_exit_then_start_does_not_register_program_again(self) -> None:
+        calls = []
+        robot = Robot(config=zero_delay_config())
+        robot.base = _Base(calls)
+        robot._last_dsp_md5 = "3" * 32
+        robot._lab_program_registered = True
+        robot._stop_lab_keepalive = lambda: calls.append("keepalive-stop")
+
+        with patch("robomaster_lab_sdk.robot.time.sleep"):
+            robot.exit_lab()
+            robot.start_lab_program()
+
+        duss_commands = [
+            (item[4], item[5], item[6])
+            for item in calls
+            if isinstance(item, tuple) and item[0] == "duss"
+        ]
+        self.assertEqual(duss_commands[-1], (0x3F, 0xAB, "01"))
+        self.assertFalse(any(command[1] == 0xA2 for command in duss_commands))
 
 
 if __name__ == "__main__":

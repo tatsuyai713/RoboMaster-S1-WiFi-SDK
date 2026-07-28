@@ -76,19 +76,114 @@ finally:
 5. `start_lab_bridge()`でHost UDP bridgeを開始
 6. `stop_lab_bridge()`でHost UDP bridgeだけを停止
 7. `stop_lab_program()`で実機のLabプログラムを停止
+8. `exit_lab()`で実機をLab modeから通常状態へ戻す
 
 Lab mode切り替え直後にFTPがまだ受け付けられない場合、既定`5.0 s`以内はuploadを再試行します。
 Start後も既定`5.0 s`以内に実測telemetryが返らなければ、成功を装わず`TimeoutError`を送出し、
 Host bridgeと機体Lab programを停止して接続を閉じます。FTP転送完了とtelemetry応答を状態境界に使うため、
 固定sleepだけで起動成功と判定する実装ではありません。
 
+### Lab lifecycleの実測結果
+
+次の説明は推測ではなく、Windows版RoboMaster Appを記録した以下のDUSS抽出結果に基づきます。
+
+- `Log/labo-in-out-duss.csv`
+- `Log/lab-in-twisterpy-out-duss.csv`
+- `Log/labo-duss.csv`
+
+Lab関連には、少なくとも次の4状態があります。これらを同じ状態として扱ってはいけません。
+
+| 状態 | 意味 | 主な操作 |
+|---|---|---|
+| Lab mode | `020302`を周期送信する機体mode | `enter_lab()` / `exit_lab()` |
+| DSP転送・登録 | `/python/python_raw.dsp`とGUID/sign/MD5のruntime登録 | `upload_lab_bridge()` / 初回`start_lab_program()` |
+| Program実行 | 登録済みDSPが実行中か停止中か | `start_lab_program()` / `stop_lab_program()` |
+| Host Bridge | Host側UDP送受信processが起動中か | `start_lab_bridge()` / `stop_lab_bridge()` |
+
+`Exit Lab`は`Stop Program`や`Stop Bridge`の別名ではありません。また、記録したApp通信では
+`Exit Lab`時にDSP/runtime登録を削除するDUSSは観測されていません。
+
+#### Enter Lab
+
+2つの入退場logで共通して観測した順序は次の通りです。
+
+| 順序 | sender -> receiver | command | payload | 観測内容 |
+|---:|---|---|---|---|
+| 1 | `0x02 -> 0x09` | `0x3f/04` | `020302` | Lab modeへ遷移 |
+| 2 | `0x02 -> 0x09` | `0x3f/04` | `020302` | 約1秒周期のLab mode維持 |
+| 3 | `0x02 -> 0x09` | `0x3f/09` | `05000000...` | Lab/skill parameter設定 |
+| 4 | `0x02 -> 0x09` | `0x3f/57` | empty | capability/state query |
+
+実測では、最初の`020302`から`0x3f/09`まで約`5.71 s`または`7.18 s`、
+`0x3f/09`から`0x3f/57`までは約`0.99-1.00 s`でした。この差には画面遷移や
+操作待ちが含まれる可能性があるため、firmware必須待ち時間とは断定しません。
+
+Enter前は`0x3f/04 000300`が約1秒周期、Enter後は`020302`が約1秒周期で送られます。
+したがってLab modeの通信上の判定は、単発commandではなくkeepalive payloadの切替で行います。
+
+#### Uploadと初回Start
+
+観測した初回実行列は次の通りです。GUID markerはDSP形式により`0x2d`、`0x9d`、
+full markerは`0x21`、`0x51`などの差があります。
+
+| 段階 | command | payload概要 |
+|---|---|---|
+| runtime prepare | `0x3f/4c` | `00` |
+| metadata | `0x3f/a3` | marker + GUID + sign |
+| GUID metadata | `0x3f/a3` | marker + GUID + `0000` |
+| upload size | `0x3f/a1` | `01000400` + byte数 |
+| FTP転送 | TCP/21 | `/python/python_raw.dsp` |
+| content登録 | `0x3f/a2` | `0100` + DSP MD5 |
+| start metadata | `0x3f/a3` | `52` + GUID + sign |
+| runtime notify | `0x3f/ba` | `00` |
+| start request | `0x3f/ab` | `01` |
+
+#### Stop Programと再Start
+
+`Stop Program`はLab modeを維持したままruntimeだけを停止します。
+
+| 操作 | 観測DUSS |
+|---|---|
+| Stop Program | `0x3f/a3` marker `05`または`55`、続いて`0x3f/ba 00` |
+| Stop後の維持 | `0x3f/04 020302`を約1秒周期で継続 |
+| 再Start | `0x3f/ab 01`だけ。A2/A3による再登録なし |
+
+したがって`Stop Program`後の`Start Program`で、Uploadやcontent登録を繰り返してはいけません。
+
+#### Exit Lab
+
+2つの入退場logで、Exit時に共通して観測した列は次の通りです。
+
+| 順序 | sender -> receiver | command | payload |
+|---:|---|---|---|
+| 1 | `0x02 -> 0x09` | `0x3f/04` | `000300` |
+| 2 | `0x02 -> 0x09` | `0x3f/77` | `010300` |
+| 3 | `0x02 -> 0x09` | `0x01/04` | neutral control |
+| 4 | `0x02 -> 0x09` | `0x3f/04` | `000300`を約1秒周期で継続 |
+
+`000300`と`010300`は同一UDP datagram内ではなく、別DUSSとして約`0.07 ms`差で送信されていました。
+Exit後もneutral controlは約`7-8 Hz`で継続しています。
+
+重要な制約:
+
+- Exit時に`0x3f/a1`、`a2`、`a3`、`ab`、`ba`によるruntime登録解除は観測されていない
+- 実機はExit後も登録済みDSPを保持する
+- 実測上、Exit後でも`0x3f/ab 01`を直接送ると登録済みDSPを再実行できる
+- したがって「Exit後にStart requestが拒否されたか」はLab mode終了の判定条件にはならない
+- Lab mode終了は`020302`が止まり、`000300`の周期維持へ切り替わったことで判定する
+- Host Bridgeの開始・停止はこのDUSS mode遷移とは独立している
+
+`enter_lab()`を再度実行すると`020302`維持へ戻ります。DSPを変更していなければ登録済みruntimeは
+残っているため、再Uploadせず`0x3f/ab 01`だけで再開できる場合があります。DSPを変更した場合は
+必ずUploadと初回登録列をやり直します。
+
 機体・firmware・無線環境に合わせた調整は`LabSdkConfig`で行えます。
 
 | 設定 | 既定値 | 用途 |
 |---|---:|---|
 | `connect_settle_sec` | `0.5` | Connect完了後の安定待ち |
-| `lab_mode_settle_sec` | `1.0` | Lab mode遷移後の安定待ち |
-| `upload_settle_sec` | `0.5` | FTP upload完了後の安定待ち |
+| `lab_mode_settle_sec` | `1.0` | `020302`からparameter設定まで、および設定からqueryまでの各安定待ち |
+| `upload_settle_sec` | `0.5` | FTP upload完了後からStartを受け付けるまでの安定待ち |
 | `program_start_settle_sec` | `1.0` | Start/runtime notify後の初期待ち |
 | `upload_retry_timeout_sec` | `5.0` | FTP upload再試行の期限 |
 | `bridge_ready_timeout_sec` | `5.0` | Start後のtelemetry応答期限 |
@@ -368,6 +463,7 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 | `start_lab_bridge()` | Host I/O bridgeだけを起動 |
 | `stop_lab_bridge()` | Host I/O bridgeだけを停止 |
 | `stop_lab_program()` | Lab programを停止 |
+| `exit_lab()` | Lab mode keepaliveを`020302`から通常状態`000300`へ戻す |
 | `robomaster_lab_sdk.bridge.LabBridge` | JSON UDP bridgeのlow-level access |
 | `robomaster_lab_sdk.gui` | DSP選択、GUI upload/start helper |
 

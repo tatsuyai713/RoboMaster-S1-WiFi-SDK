@@ -33,7 +33,7 @@ class LabGuiProcessTests(unittest.TestCase):
             app.on_close()
         self.assertFalse(decoder.is_alive())
 
-    def test_telemetry_formatter_runs_in_a_separate_process_and_stops(self) -> None:
+    def test_gui_uses_latest_telemetry_cache_without_formatter_process(self) -> None:
         args = argparse.Namespace(
             robot_ip="",
             appid="b6359877",
@@ -43,16 +43,13 @@ class LabGuiProcessTests(unittest.TestCase):
             debug=False,
         )
         app = lab_app.LabApp(args)
-        formatter = app.telemetry_formatter
         try:
             app.withdraw()
             app.update()
-            self.assertIsNotNone(formatter.pid)
-            self.assertNotEqual(formatter.pid, os.getpid())
-            self.assertTrue(formatter.is_alive())
+            self.assertFalse(hasattr(app, "telemetry_formatter"))
+            self.assertIsNone(app.pending_telemetry)
         finally:
             app.on_close()
-        self.assertFalse(formatter.is_alive())
 
 
 if __name__ == "__main__":
