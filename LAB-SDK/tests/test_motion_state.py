@@ -10,7 +10,6 @@ import unittest
 
 from robomaster_lab_sdk.chassis import Chassis
 from robomaster_lab_sdk.bridge import (
-    MAX_PRIORITY_COMMANDS,
     LabBridge,
     LabTelemetry,
     _tx_process_main,
@@ -83,10 +82,10 @@ class _ComponentRobot:
 
 
 class MotionStateTests(unittest.TestCase):
-    def test_bridge_motion_queue_is_latest_only_and_events_are_bounded(self) -> None:
+    def test_bridge_motion_is_latest_only_and_events_are_never_discarded(self) -> None:
         bridge = LabBridge("127.0.0.1")
-        bridge._tx_priority_queue = queue.Queue(maxsize=MAX_PRIORITY_COMMANDS)
-        bridge._tx_event_queue = queue.Queue(maxsize=2)
+        bridge._tx_priority_queue = queue.Queue()
+        bridge._tx_event_queue = queue.Queue()
         bridge._tx_state_queue = queue.Queue(maxsize=1)
 
         for value in range(100):
@@ -98,17 +97,30 @@ class MotionStateTests(unittest.TestCase):
 
         self.assertTrue(bridge.call("led", "set_flash", freq=1))
         self.assertTrue(bridge.call("led", "set_flash", freq=2))
-        self.assertFalse(bridge.call("led", "set_flash", freq=3))
+        self.assertTrue(bridge.call("led", "set_flash", freq=3))
+        self.assertEqual(bridge._tx_event_queue.qsize(), 3)
 
         self.assertTrue(bridge.stop_gimbal())
         self.assertEqual(bridge._tx_priority_queue.qsize(), 1)
+
+    def test_led_and_blaster_events_are_all_queued(self) -> None:
+        bridge = LabBridge("127.0.0.1")
+        bridge._tx_priority_queue = queue.Queue()
+        bridge._tx_event_queue = queue.Queue()
+        bridge._tx_state_queue = queue.Queue(maxsize=1)
+
+        for index in range(100):
+            self.assertTrue(bridge.call("led", "set_flash", freq=index))
+            self.assertTrue(bridge.send(fire=True, gun_type="led"))
+
+        self.assertEqual(bridge._tx_event_queue.qsize(), 200)
 
     def test_independent_stop_commands_are_not_coalesced(self) -> None:
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         receiver.bind(("127.0.0.1", 0))
         receiver.settimeout(1.0)
         port = receiver.getsockname()[1]
-        priority_queue = queue.Queue(maxsize=MAX_PRIORITY_COMMANDS)
+        priority_queue = queue.Queue()
         event_queue = queue.Queue()
         state_queue = queue.Queue()
         status_queue = queue.Queue()
@@ -151,10 +163,8 @@ class MotionStateTests(unittest.TestCase):
 
     def test_arm_and_stop_share_the_ordered_priority_queue(self) -> None:
         bridge = LabBridge("127.0.0.1")
-        bridge._tx_priority_queue = queue.Queue(
-            maxsize=MAX_PRIORITY_COMMANDS
-        )
-        bridge._tx_event_queue = queue.Queue(maxsize=2)
+        bridge._tx_priority_queue = queue.Queue()
+        bridge._tx_event_queue = queue.Queue()
         bridge._tx_state_queue = queue.Queue(maxsize=1)
 
         self.assertTrue(bridge.arm())

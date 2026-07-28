@@ -53,13 +53,8 @@ class Robot:
         self.conn_type = ""
         self.proto_type = ""
         self.base = BaseRobot(robot_ip=robot_ip, local_ip=local_ip, appid=appid, debug=debug)
-        self.bridge = LabBridge(
-            robot_ip=robot_ip,
-            control_port=self.config.control_port,
-            telemetry_port=self.config.telemetry_port,
-            debug=debug,
-            require_session_id=True,
-        )
+        self.bridge = self._create_bridge()
+        self._host_bridge_started = False
         self._callbacks: dict[str, list[Callable[[object], None]]] = defaultdict(list)
         self._command = {
             "x": 0.0,
@@ -117,6 +112,15 @@ class Robot:
         self.ai_module = AiModule(self)
         self.media = Media(self)
 
+    def _create_bridge(self) -> LabBridge:
+        return LabBridge(
+            robot_ip=self.robot_ip,
+            control_port=self.config.control_port,
+            telemetry_port=self.config.telemetry_port,
+            debug=self.debug,
+            require_session_id=True,
+        )
+
     @property
     def connected(self) -> bool:
         return self.base.connected
@@ -137,7 +141,9 @@ class Robot:
         return self.base.send_duss(*args, **kwargs)
 
     def initialize(self, conn_type: str = "sta", proto_type: str = "udp", sn: str | None = None, **kwargs) -> bool:
-        auto_lab = bool(kwargs.pop("auto_lab", True))
+        # Retain tolerance for callers that used the old option, but initialization
+        # now has one responsibility: establish the robot connection.
+        kwargs.pop("auto_lab", None)
         self.conn_type = conn_type
         self.proto_type = proto_type
         if not self._base_events_bound:
@@ -154,20 +160,6 @@ class Robot:
             return False
         self.robot_ip = self.base.robot_ip
         self.bridge.robot_ip = self.robot_ip
-        if auto_lab:
-            try:
-                time.sleep(self.config.connect_settle_sec)
-                self.enter_lab()
-                time.sleep(self.config.lab_mode_settle_sec)
-                self.upload_lab_bridge()
-                time.sleep(self.config.upload_settle_sec)
-                self.start_lab_bridge()
-            except Exception:
-                try:
-                    self.bridge.close()
-                finally:
-                    self.base.close()
-                raise
         return True
 
     def get_module(self, name: str):
@@ -218,11 +210,7 @@ class Robot:
 
     def close(self) -> None:
         self._stop_lab_keepalive()
-        self.stop_command_stream()
-        try:
-            self.bridge.close()
-        except Exception:
-            pass
+        self.stop_lab_bridge()
         try:
             if self._last_guid and self._last_sign:
                 self._send_lab_metadata(self._last_guid, self._last_sign, 0x05)
@@ -339,8 +327,25 @@ class Robot:
     def send_lab_upload_size(self, byte_count: int) -> None:
         self._send_lab_upload_size(byte_count)
 
-    def start_lab_program(self, dsp_md5_hex: str) -> None:
-        self.base.send_duss(0x02, 0xA9, 0x40, 0x3F, 0xA2, b"\x01\x00" + bytes.fromhex(dsp_md5_hex))
+    def start_lab_program(self, dsp_md5_hex: str | None = None) -> None:
+        if dsp_md5_hex:
+            self._last_dsp_md5 = dsp_md5_hex
+        if not self._last_dsp_md5:
+            self.upload_lab_bridge()
+        self._stop_lab_keepalive()
+        self.base.send_duss(
+            0x02,
+            0xA9,
+            0x40,
+            0x3F,
+            0xA2,
+            b"\x01\x00" + bytes.fromhex(self._last_dsp_md5),
+        )
+        time.sleep(0.02)
+        self._send_lab_metadata(self._last_guid, self._last_sign, 0x52)
+        time.sleep(0.02)
+        self._send_lab_runtime_notify()
+        time.sleep(self.config.program_start_settle_sec)
 
     def stop_lab_program(self) -> None:
         self._stop_lab_keepalive()
@@ -380,14 +385,11 @@ class Robot:
         return self._last_dsp_md5
 
     def start_lab_bridge(self) -> None:
-        if not self._last_dsp_md5:
-            self.upload_lab_bridge()
-        self.base.send_duss(0x02, 0xA9, 0x40, 0x3F, 0xA2, b"\x01\x00" + bytes.fromhex(self._last_dsp_md5))
-        time.sleep(0.02)
-        self._send_lab_metadata(self._last_guid, self._last_sign, 0x52)
-        time.sleep(0.02)
-        self._send_lab_runtime_notify()
-        time.sleep(self.config.program_start_settle_sec)
+        if self._host_bridge_started:
+            return
+        if any(self.bridge.worker_pids.values()):
+            self.bridge.close()
+            self.bridge = self._create_bridge()
         self.bridge.on_telemetry(self._handle_telemetry)
         self.bridge.start()
         try:
@@ -404,6 +406,21 @@ class Robot:
         self.bridge.stop_robot()
         self._sync_telemetry_requests()
         self.start_command_stream()
+        self._host_bridge_started = True
+
+    def stop_lab_bridge(self) -> None:
+        if not self._host_bridge_started and not any(self.bridge.worker_pids.values()):
+            return
+        self.stop_command_stream()
+        try:
+            self.bridge.stop_robot()
+        except Exception:
+            pass
+        try:
+            self.bridge.close()
+        finally:
+            self._host_bridge_started = False
+            self.bridge = self._create_bridge()
 
     def _wait_for_lab_bridge(self) -> None:
         timeout = self.config.bridge_ready_timeout_sec
@@ -473,7 +490,7 @@ class Robot:
             )
         self.bridge.prime(count=1)
         self._command_stop.clear()
-        self._command_wake.set()
+        self._command_wake.clear()
         self._command_thread = threading.Thread(
             target=self._command_loop,
             name="robomaster-lab-command",

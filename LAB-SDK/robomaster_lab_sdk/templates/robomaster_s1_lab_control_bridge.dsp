@@ -31,10 +31,6 @@ def stop_motion():
     except Exception:
         pass
     try:
-        chassis_ctrl.stop()
-    except Exception:
-        pass
-    try:
         gimbal_ctrl.rotate_with_speed(0, 0)
     except Exception:
         pass
@@ -234,6 +230,44 @@ def pending_event_command(command):
     return None
 
 
+def text_number(text, name, default=0.0):
+    marker = '"' + name + '":'
+    start = text.find(marker)
+    if start < 0:
+        return default
+    start = start + len(marker)
+    end = text.find(",", start)
+    close = text.find("}", start)
+    if end < 0 or (close >= 0 and close < end):
+        end = close
+    if end < 0:
+        return default
+    try:
+        return float(text[start:end])
+    except Exception:
+        return default
+
+
+def parse_incoming(data, json_module):
+    text = data.decode("utf-8")
+    if (
+        '"module":' in text
+        or '"fire":' in text
+        or '"led":' in text
+        or '"mode":' in text
+        or '"stop":' in text
+    ):
+        return json_module.loads(text)
+    incoming = {}
+    for key in ("x", "y", "z", "gimbal_pitch", "gimbal_yaw"):
+        marker = '"' + key + '":'
+        if marker in text:
+            incoming[key] = text_number(text, key, 0.0)
+    incoming["command_seq"] = int(text_number(text, "command_seq", 0))
+    incoming["session_id"] = int(text_number(text, "session_id", 0))
+    return incoming
+
+
 def set_robot_mode(command):
     mode = str(command.get("mode", "")).lower()
     if mode in ("free", "robot_mode_free"):
@@ -290,6 +324,21 @@ def gimbal_command_is_zero(command):
     return (
         number(command, "gimbal_pitch", number(command, "gimbal_pitch_rate", 0.0)) == 0.0
         and number(command, "gimbal_yaw", number(command, "gimbal_yaw_rate", 0.0)) == 0.0
+    )
+
+
+def chassis_commands_equal(left, right):
+    return (
+        number(left, "x", 0.0) == number(right, "x", 0.0)
+        and number(left, "y", 0.0) == number(right, "y", 0.0)
+        and number(left, "z", 0.0) == number(right, "z", 0.0)
+    )
+
+
+def gimbal_commands_equal(left, right):
+    return (
+        number(left, "gimbal_pitch", 0.0) == number(right, "gimbal_pitch", 0.0)
+        and number(left, "gimbal_yaw", 0.0) == number(right, "gimbal_yaw", 0.0)
     )
 
 
@@ -363,7 +412,7 @@ def apply_generic_call(command):
         if method == "rotate_with_speed":
             return safe_call(chassis_ctrl.rotate_with_speed, direction_value(params.get("direction", "clockwise")), number(params, "speed", 0))
         if method == "stop":
-            return safe_call(chassis_ctrl.stop)
+            return safe_call(chassis_ctrl.move_with_speed, 0, 0, 0)
 
     if module == "gimbal":
         if method == "set_rotate_speed":
@@ -373,7 +422,7 @@ def apply_generic_call(command):
         if method == "recenter":
             return safe_call(gimbal_ctrl.recenter)
         if method == "stop":
-            return safe_call(gimbal_ctrl.stop)
+            return safe_call(gimbal_ctrl.rotate_with_speed, 0, 0)
         if method == "suspend":
             return safe_call(gimbal_ctrl.suspend)
         if method == "resume":
@@ -463,6 +512,28 @@ def service_fire_events(time_module):
         LED_GUN_OFF_TIME = 0.0
 
 
+def apply_chassis_motion(command):
+    vx = clamp(number(command, "x", number(command, "vx", 0.0)), -1.0, 1.0)
+    vy = clamp(number(command, "y", number(command, "vy", 0.0)), -1.0, 1.0)
+    yaw = clamp(number(command, "z", number(command, "chassis_yaw_rate", 0.0)), -1.0, 1.0)
+    return safe_call(
+        chassis_ctrl.move_with_speed,
+        vx * MAX_CHASSIS_SPEED,
+        vy * MAX_CHASSIS_SPEED,
+        yaw * MAX_CHASSIS_YAW_SPEED,
+    )
+
+
+def apply_gimbal_motion(command):
+    gp = clamp(number(command, "gimbal_pitch", number(command, "gimbal_pitch_rate", 0.0)), -1.0, 1.0)
+    gy = clamp(number(command, "gimbal_yaw", number(command, "gimbal_yaw_rate", 0.0)), -1.0, 1.0)
+    return safe_call(
+        gimbal_ctrl.rotate_with_speed,
+        int(gy * MAX_GIMBAL_SPEED),
+        int(gp * MAX_GIMBAL_SPEED),
+    )
+
+
 def apply_command(command, time_module):
     event_only = (
         (command.get("led", False) or command.get("fire", False) or ("module" in command and "method" in command))
@@ -488,40 +559,77 @@ def apply_command(command, time_module):
         stop_motion()
         return
     if has_chassis_motion_fields(command):
-        vx = clamp(number(command, "x", number(command, "vx", 0.0)), -1.0, 1.0)
-        vy = clamp(number(command, "y", number(command, "vy", 0.0)), -1.0, 1.0)
-        yaw = clamp(number(command, "z", number(command, "chassis_yaw_rate", 0.0)), -1.0, 1.0)
-        safe_call(chassis_ctrl.move_with_speed, vx * MAX_CHASSIS_SPEED, vy * MAX_CHASSIS_SPEED, yaw * MAX_CHASSIS_YAW_SPEED)
+        apply_chassis_motion(command)
     if has_gimbal_motion_fields(command):
-        gp = clamp(number(command, "gimbal_pitch", number(command, "gimbal_pitch_rate", 0.0)), -1.0, 1.0)
-        gy = clamp(number(command, "gimbal_yaw", number(command, "gimbal_yaw_rate", 0.0)), -1.0, 1.0)
-        safe_call(gimbal_ctrl.rotate_with_speed, gy * MAX_GIMBAL_SPEED, gp * MAX_GIMBAL_SPEED)
+        apply_gimbal_motion(command)
 
 
-def read_telemetry_values(time_module):
+def read_telemetry_values(time_module, sample_state):
     values = {}
+    sample_start = time_module.time()
+    read_start = sample_start
     values["x"] = value_text(chassis_ctrl.get_position_based_power_on, rm_define.chassis_forward)
-    time_module.sleep(0.02)
+    read_done = time_module.time()
+    values["read_x_ms"] = (read_done - read_start) * 1000.0
+    read_start = read_done
     values["y"] = value_text(chassis_ctrl.get_position_based_power_on, rm_define.chassis_translation)
-    time_module.sleep(0.02)
+    read_done = time_module.time()
+    values["read_y_ms"] = (read_done - read_start) * 1000.0
+    read_start = read_done
     values["yaw"] = value_text(chassis_ctrl.get_attitude, rm_define.chassis_yaw)
-    time_module.sleep(0.02)
-    values["vx"] = value_text(chassis_ctrl.get_speed, rm_define.chassis_forward)
-    time_module.sleep(0.02)
-    values["vy"] = value_text(chassis_ctrl.get_speed, rm_define.chassis_translation)
-    time_module.sleep(0.02)
+    read_done = time_module.time()
+    values["read_yaw_ms"] = (read_done - read_start) * 1000.0
+    chassis_done = read_done
+    try:
+        x_value = float(values["x"])
+        y_value = float(values["y"])
+        previous_time = sample_state.get("sample_position_time")
+        previous_x = sample_state.get("sample_position_x")
+        previous_y = sample_state.get("sample_position_y")
+        if previous_time is not None and chassis_done > previous_time:
+            position_dt = chassis_done - previous_time
+            values["vx"] = (x_value - previous_x) / position_dt
+            values["vy"] = (y_value - previous_y) / position_dt
+        else:
+            values["vx"] = 0.0
+            values["vy"] = 0.0
+        sample_state["sample_position_time"] = chassis_done
+        sample_state["sample_position_x"] = x_value
+        sample_state["sample_position_y"] = y_value
+    except Exception:
+        values["vx"] = "null"
+        values["vy"] = "null"
+    values["read_vx_ms"] = 0
+    values["read_vy_ms"] = 0
+    read_start = time_module.time()
     values["gimbal_yaw"] = value_text(gimbal_ctrl.get_axis_angle, rm_define.gimbal_axis_yaw)
-    time_module.sleep(0.02)
+    read_done = time_module.time()
+    values["read_gimbal_yaw_ms"] = (read_done - read_start) * 1000.0
+    read_start = read_done
     values["gimbal_pitch"] = value_text(gimbal_ctrl.get_axis_angle, rm_define.gimbal_axis_pitch)
+    read_done = time_module.time()
+    values["read_gimbal_pitch_ms"] = (read_done - read_start) * 1000.0
+    sample_done = read_done
+    values["sample_chassis_ms"] = (chassis_done - sample_start) * 1000.0
+    values["sample_gimbal_ms"] = (sample_done - chassis_done) * 1000.0
+    values["sample_total_ms"] = (sample_done - sample_start) * 1000.0
     return values
 
 
-def build_telemetry_text(sequence, time_ms, session_id, values):
+def build_telemetry_text(sequence, time_ms, session_id, values, command_seq, command_x, command_gimbal_yaw, applied_x, applied_gimbal_yaw, rx_packets, main_loops, main_stage):
     return (
         '{"type":"telemetry"'
         + ',"sequence":' + str(sequence)
         + ',"time_ms":' + str(time_ms)
         + ',"session_id":' + str(session_id)
+        + ',"rx_command_seq":' + str(command_seq)
+        + ',"rx_x":' + str(command_x)
+        + ',"rx_gimbal_yaw":' + str(command_gimbal_yaw)
+        + ',"applied_x":' + str(applied_x)
+        + ',"applied_gimbal_yaw":' + str(applied_gimbal_yaw)
+        + ',"rx_packets":' + str(rx_packets)
+        + ',"main_loops":' + str(main_loops)
+        + ',"main_stage":' + str(main_stage)
         + ',"x":' + str(values.get("x", "null"))
         + ',"y":' + str(values.get("y", "null"))
         + ',"yaw":' + str(values.get("yaw", "null"))
@@ -529,8 +637,249 @@ def build_telemetry_text(sequence, time_ms, session_id, values):
         + ',"vy":' + str(values.get("vy", "null"))
         + ',"gimbal_yaw":' + str(values.get("gimbal_yaw", "null"))
         + ',"gimbal_pitch":' + str(values.get("gimbal_pitch", "null"))
+        + ',"read_x_ms":' + str(values.get("read_x_ms", 0))
+        + ',"read_y_ms":' + str(values.get("read_y_ms", 0))
+        + ',"read_yaw_ms":' + str(values.get("read_yaw_ms", 0))
+        + ',"read_vx_ms":' + str(values.get("read_vx_ms", 0))
+        + ',"read_vy_ms":' + str(values.get("read_vy_ms", 0))
+        + ',"read_gimbal_yaw_ms":' + str(values.get("read_gimbal_yaw_ms", 0))
+        + ',"read_gimbal_pitch_ms":' + str(values.get("read_gimbal_pitch_ms", 0))
+        + ',"sample_chassis_ms":' + str(values.get("sample_chassis_ms", 0))
+        + ',"sample_gimbal_ms":' + str(values.get("sample_gimbal_ms", 0))
+        + ',"sample_total_ms":' + str(values.get("sample_total_ms", 0))
+        + ',"telemetry_loop_ms":' + str(values.get("telemetry_loop_ms", 0))
+        + ',"telemetry_build_ms":' + str(values.get("telemetry_build_ms", 0))
+        + ',"telemetry_send_ms":' + str(values.get("telemetry_send_ms", 0))
         + '}'
     )
+
+
+def store_incoming(data, source, state, json_module, time_module):
+    try:
+        incoming = parse_incoming(data, json_module)
+    except Exception:
+        return
+    event_command = pending_event_command(incoming)
+    chassis_command = None
+    gimbal_command = None
+    command_time = time_module.time()
+    lock = state["incoming_lock"]
+    lock.acquire()
+    try:
+        state["rx_packets"] = state["rx_packets"] + 1
+        if "session_id" in incoming:
+            state["session_id"] = incoming.get("session_id", 0)
+        if command_updates_motion_state(incoming):
+            try:
+                command_seq = int(incoming.get("command_seq", 0) or 0)
+            except Exception:
+                command_seq = 0
+            if not command_seq or command_seq >= state["last_command_seq"]:
+                state["last_command_seq"] = command_seq
+                if incoming.get("stop", False):
+                    state["chassis_command"] = default_chassis_command()
+                    state["gimbal_command"] = default_gimbal_command()
+                    chassis_command = state["chassis_command"].copy()
+                    gimbal_command = state["gimbal_command"].copy()
+                else:
+                    if has_chassis_motion_fields(incoming):
+                        state["chassis_command"] = merge_command(state["chassis_command"], incoming)
+                        chassis_command = state["chassis_command"].copy()
+                    if has_gimbal_motion_fields(incoming):
+                        state["gimbal_command"] = merge_command(state["gimbal_command"], incoming)
+                        gimbal_command = state["gimbal_command"].copy()
+                if incoming.get("stop", False) or chassis_command is not None:
+                    state["last_chassis_motion_time"] = command_time
+                if incoming.get("stop", False) or gimbal_command is not None:
+                    state["last_gimbal_motion_time"] = command_time
+        if event_command is not None:
+            state["incoming_events"].append(event_command)
+        if chassis_command is not None or gimbal_command is not None:
+            state["incoming_motion"] = (chassis_command, gimbal_command)
+    finally:
+        lock.release()
+    state["command_event"].set()
+
+
+def receive_commands(rx, state, json_module, time_module):
+    while state["running"]:
+        try:
+            data, source = rx.recvfrom(2048)
+        except Exception:
+            continue
+        store_incoming(data, source, state, json_module, time_module)
+        drain_count = 0
+        while drain_count < 64:
+            try:
+                data, source = rx.recvfrom(2048, 64)
+            except Exception:
+                break
+            drain_count = drain_count + 1
+            store_incoming(data, source, state, json_module, time_module)
+
+
+def control_commands(state, time_module):
+    command_event = state["command_event"]
+    while state["running"]:
+        command_event.wait()
+        command_event.clear()
+        event_command = None
+        motion_command = None
+        lock = state["incoming_lock"]
+        lock.acquire()
+        try:
+            if state["incoming_events"]:
+                event_command = state["incoming_events"].pop(0)
+            elif state["incoming_motion"] is not None:
+                motion_command = state["incoming_motion"]
+                state["incoming_motion"] = None
+        finally:
+            lock.release()
+        if event_command is not None:
+            apply_command(event_command, time_module)
+        elif motion_command is not None:
+            chassis_command = motion_command[0]
+            gimbal_command = motion_command[1]
+            if chassis_command is not None:
+                if not chassis_commands_equal(chassis_command, state["applied_chassis_command"]):
+                    if apply_chassis_motion(chassis_command):
+                        lock.acquire()
+                        try:
+                            state["applied_chassis_command"] = chassis_command.copy()
+                        finally:
+                            lock.release()
+            if gimbal_command is not None:
+                if not gimbal_commands_equal(gimbal_command, state["applied_gimbal_command"]):
+                    if apply_gimbal_motion(gimbal_command):
+                        lock.acquire()
+                        try:
+                            state["applied_gimbal_command"] = gimbal_command.copy()
+                        finally:
+                            lock.release()
+        lock.acquire()
+        try:
+            more_commands = bool(state["incoming_events"]) or state["incoming_motion"] is not None
+        finally:
+            lock.release()
+        if more_commands:
+            command_event.set()
+
+
+def send_telemetry(state, tx, time_module):
+    next_send_time = time_module.time()
+    while state["running"]:
+        wait_time = next_send_time - time_module.time()
+        if wait_time > 0:
+            continue
+        loop_start = time_module.time()
+        service_motion_decay(state, time_module)
+        telemetry_values = read_telemetry_values(time_module, state)
+        previous_loop_start = state.get("telemetry_loop_start")
+        if previous_loop_start is None:
+            telemetry_values["telemetry_loop_ms"] = 0
+        else:
+            telemetry_values["telemetry_loop_ms"] = (loop_start - previous_loop_start) * 1000.0
+        telemetry_values["telemetry_build_ms"] = state.get("telemetry_build_ms", 0)
+        telemetry_values["telemetry_send_ms"] = state.get("telemetry_send_ms", 0)
+        state["telemetry_loop_start"] = loop_start
+        build_start = time_module.time()
+        sequence = state["sequence"]
+        telemetry_text = build_telemetry_text(
+            sequence,
+            int(time_module.time() * 1000),
+            state["session_id"],
+            telemetry_values,
+            state["last_command_seq"],
+            number(state["chassis_command"], "x", 0.0),
+            number(state["gimbal_command"], "gimbal_yaw", 0.0),
+            number(state["applied_chassis_command"], "x", 0.0),
+            number(state["applied_gimbal_command"], "gimbal_yaw", 0.0),
+            state["rx_packets"],
+            state["main_loops"],
+            state["main_stage"],
+        )
+        target = state["target"]
+        state["sequence"] = sequence + 1
+        state["telemetry_build_ms"] = (time_module.time() - build_start) * 1000.0
+        send_start = time_module.time()
+        try:
+            tx.sendto(telemetry_text.encode("utf-8"), target)
+        except Exception:
+            pass
+        state["telemetry_send_ms"] = (time_module.time() - send_start) * 1000.0
+        next_send_time += TELEMETRY_PERIOD_SEC
+        after_send = time_module.time()
+        if next_send_time <= after_send:
+            missed_ticks = int((after_send - next_send_time) / TELEMETRY_PERIOD_SEC) + 1
+            next_send_time += missed_ticks * TELEMETRY_PERIOD_SEC
+
+
+def service_motion_decay(state, time_module):
+    state["main_loops"] = state["main_loops"] + 1
+    state["main_stage"] = 1
+    lock = state["incoming_lock"]
+    lock.acquire()
+    try:
+        chassis_command = state["chassis_command"].copy()
+        gimbal_command = state["gimbal_command"].copy()
+        chassis_motion_time = state["last_chassis_motion_time"]
+        gimbal_motion_time = state["last_gimbal_motion_time"]
+    finally:
+        lock.release()
+
+    state["main_stage"] = 2
+    service_fire_events(time_module)
+    now = time_module.time()
+    state["main_stage"] = 3
+    decay_chassis_pending = None
+    decay_gimbal_pending = None
+    chassis_elapsed = now - chassis_motion_time
+    chassis_output = chassis_command.copy()
+    if chassis_elapsed <= COMMAND_HOLD_SEC:
+        pass
+    elif chassis_elapsed <= COMMAND_TIMEOUT_SEC:
+        if chassis_command_is_zero(chassis_command):
+            chassis_output = default_chassis_command()
+        else:
+            chassis_output = decay_chassis_command(chassis_command.copy(), decay_scale(chassis_elapsed))
+    elif not chassis_command_is_zero(chassis_command):
+        chassis_command = default_chassis_command()
+        chassis_output = chassis_command.copy()
+        state["chassis_command"] = chassis_command.copy()
+    else:
+        chassis_output = default_chassis_command()
+    if chassis_elapsed > COMMAND_HOLD_SEC:
+        if not chassis_commands_equal(chassis_output, state["applied_chassis_command"]):
+            decay_chassis_pending = chassis_output.copy()
+
+    gimbal_elapsed = now - gimbal_motion_time
+    state["main_stage"] = 4
+    gimbal_output = gimbal_command.copy()
+    if gimbal_elapsed <= COMMAND_HOLD_SEC:
+        pass
+    elif gimbal_elapsed <= COMMAND_TIMEOUT_SEC:
+        if gimbal_command_is_zero(gimbal_command):
+            gimbal_output = default_gimbal_command()
+        else:
+            gimbal_output = decay_gimbal_command(gimbal_command.copy(), decay_scale(gimbal_elapsed))
+    elif not gimbal_command_is_zero(gimbal_command):
+        gimbal_command = default_gimbal_command()
+        gimbal_output = gimbal_command.copy()
+        state["gimbal_command"] = gimbal_command.copy()
+    else:
+        gimbal_output = default_gimbal_command()
+    if gimbal_elapsed > COMMAND_HOLD_SEC:
+        if not gimbal_commands_equal(gimbal_output, state["applied_gimbal_command"]):
+            decay_gimbal_pending = gimbal_output.copy()
+    if decay_chassis_pending is not None or decay_gimbal_pending is not None:
+        lock.acquire()
+        try:
+            if state["incoming_motion"] is None:
+                state["incoming_motion"] = (decay_chassis_pending, decay_gimbal_pending)
+        finally:
+            lock.release()
+        state["command_event"].set()
+    state["main_stage"] = 5
 
 
 def start():
@@ -542,7 +891,10 @@ def start():
         time_module = root_me("time")
         socket_module = root_me("socket")
         json_module = root_me("json")
+        thread_module = root_me("_" + "thread")
         threading_module = root_me("threading")
+        sys_module = root_me("sys")
+        sys_module.setswitchinterval(0.0001)
     except Exception as exc:
         print("import failed:", str(exc))
         mark_failure()
@@ -552,14 +904,19 @@ def start():
         rx = socket_module.socket(socket_module.AF_INET, socket_module.SOCK_DGRAM)
         rx.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_REUSEADDR, 1)
         try:
-            rx.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_RCVBUF, 262144)
+            rx.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_RCVBUF, 4096)
         except Exception:
             pass
         rx.bind(("0.0.0.0", COMMAND_PORT))
-        rx.setblocking(False)
+        rx.setblocking(True)
         tx = socket_module.socket(socket_module.AF_INET, socket_module.SOCK_DGRAM)
         tx.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_REUSEADDR, 1)
         tx.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_BROADCAST, 1)
+        try:
+            tx.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_SNDBUF, 262144)
+        except Exception:
+            pass
+        tx.setblocking(False)
         state = {
             "chassis_command": default_chassis_command(),
             "gimbal_command": default_gimbal_command(),
@@ -569,7 +926,17 @@ def start():
             "sequence": 0,
             "session_id": 0,
             "last_command_seq": 0,
-            "pending_commands": [],
+            "rx_packets": 0,
+            "main_loops": 0,
+            "main_stage": 0,
+            "incoming_lock": thread_module.allocate_lock(),
+            "incoming_events": [],
+            "incoming_motion": None,
+            "command_event": threading_module.Event(),
+            "stop_event": threading_module.Event(),
+            "running": True,
+            "applied_chassis_command": default_chassis_command(),
+            "applied_gimbal_command": default_gimbal_command(),
             "telemetry_values": {
                 "x": "null",
                 "y": "null",
@@ -580,123 +947,14 @@ def start():
                 "gimbal_pitch": "null",
             },
         }
-        telemetry_lock = threading_module.Lock()
-
-        def telemetry_send_loop():
-            next_send_time = time_module.time()
-            while True:
-                with telemetry_lock:
-                    target = state["target"]
-                    sequence = state["sequence"]
-                    session_id = state["session_id"]
-                    telemetry_values = state["telemetry_values"].copy()
-                    state["sequence"] = sequence + 1
-                telemetry_text = build_telemetry_text(
-                    sequence,
-                    int(time_module.time() * 1000),
-                    session_id,
-                    telemetry_values,
-                )
-                try:
-                    tx.sendto(telemetry_text.encode("utf-8"), target)
-                except Exception:
-                    pass
-                next_send_time += CONTROL_PERIOD_SEC
-                wait_time = next_send_time - time_module.time()
-                if wait_time > 0:
-                    time_module.sleep(wait_time)
-
-        def telemetry_sample_loop():
-            while True:
-                telemetry_values = read_telemetry_values(time_module)
-                with telemetry_lock:
-                    state["telemetry_values"] = telemetry_values
-
-        send_thread = threading_module.Thread(target=telemetry_send_loop)
-        send_thread.daemon = True
-        send_thread.start()
-        sample_thread = threading_module.Thread(target=telemetry_sample_loop)
-        sample_thread.daemon = True
-        sample_thread.start()
-
-        next_tick_time = time_module.time()
-        while True:
-            for receive_attempt in range(16):
-                try:
-                    data, source = rx.recvfrom(2048)
-                except Exception:
-                    break
-                try:
-                    incoming = json_module.loads(data.decode("utf-8"))
-                except Exception:
-                    continue
-                with telemetry_lock:
-                    state["target"] = (source[0], TELEMETRY_PORT)
-                    if "session_id" in incoming:
-                        state["session_id"] = incoming.get("session_id", 0)
-                event_command = pending_event_command(incoming)
-                if event_command is not None:
-                    apply_command(event_command, time_module)
-                if command_updates_motion_state(incoming):
-                    try:
-                        command_seq = int(incoming.get("command_seq", 0) or 0)
-                    except Exception:
-                        command_seq = 0
-                    if not command_seq or command_seq >= state["last_command_seq"]:
-                        state["last_command_seq"] = command_seq
-                        command_time = time_module.time()
-                        if incoming.get("stop", False):
-                            state["chassis_command"] = default_chassis_command()
-                            state["gimbal_command"] = default_gimbal_command()
-                        else:
-                            if has_chassis_motion_fields(incoming):
-                                state["chassis_command"] = merge_command(state["chassis_command"], incoming)
-                            if has_gimbal_motion_fields(incoming):
-                                state["gimbal_command"] = merge_command(state["gimbal_command"], incoming)
-                        if incoming.get("stop", False) or has_chassis_motion_fields(incoming):
-                            state["last_chassis_motion_time"] = command_time
-                        if incoming.get("stop", False) or has_gimbal_motion_fields(incoming):
-                            state["last_gimbal_motion_time"] = command_time
-
-            service_fire_events(time_module)
-            now = time_module.time()
-            if now >= next_tick_time:
-                chassis_command = state["chassis_command"].copy()
-                gimbal_command = state["gimbal_command"].copy()
-                chassis_elapsed = now - state["last_chassis_motion_time"]
-                if chassis_elapsed <= COMMAND_HOLD_SEC:
-                    if not chassis_command_is_zero(chassis_command):
-                        apply_command(chassis_command, time_module)
-                elif chassis_elapsed <= COMMAND_TIMEOUT_SEC:
-                    if chassis_command_is_zero(chassis_command):
-                        chassis_command = default_chassis_command()
-                    else:
-                        apply_command(decay_chassis_command(chassis_command.copy(), decay_scale(chassis_elapsed)), time_module)
-                elif not chassis_command_is_zero(chassis_command):
-                    chassis_command = default_chassis_command()
-                    apply_command(chassis_command, time_module)
-                    state["chassis_command"] = chassis_command.copy()
-
-                gimbal_elapsed = now - state["last_gimbal_motion_time"]
-                if gimbal_elapsed <= COMMAND_HOLD_SEC:
-                    if not gimbal_command_is_zero(gimbal_command):
-                        apply_command(gimbal_command, time_module)
-                elif gimbal_elapsed <= COMMAND_TIMEOUT_SEC:
-                    if gimbal_command_is_zero(gimbal_command):
-                        gimbal_command = default_gimbal_command()
-                    else:
-                        apply_command(decay_gimbal_command(gimbal_command.copy(), decay_scale(gimbal_elapsed)), time_module)
-                elif not gimbal_command_is_zero(gimbal_command):
-                    gimbal_command = default_gimbal_command()
-                    apply_command(gimbal_command, time_module)
-                    state["gimbal_command"] = gimbal_command.copy()
-                next_tick_time += CONTROL_PERIOD_SEC
-                after_tick = time_module.time()
-                if next_tick_time <= after_tick:
-                    missed_ticks = int((after_tick - next_tick_time) / CONTROL_PERIOD_SEC) + 1
-                    next_tick_time += missed_ticks * CONTROL_PERIOD_SEC
-            time_module.sleep(0.001)
+        thread_module.start_new_thread(receive_commands, (rx, state, json_module, time_module))
+        thread_module.start_new_thread(control_commands, (state, time_module))
+        send_telemetry(state, tx, time_module)
     except Exception as exc:
+        try:
+            state["main_stage"] = -state["main_stage"]
+        except Exception:
+            pass
         print("child udp bridge failed:", str(exc))
         mark_failure(time_module)
         return

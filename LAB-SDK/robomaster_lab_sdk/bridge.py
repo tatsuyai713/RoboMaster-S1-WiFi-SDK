@@ -12,7 +12,6 @@ from typing import Callable
 from .config import DEFAULT_CONTROL_PORT, DEFAULT_TELEMETRY_PORT
 
 
-MAX_PRIORITY_COMMANDS = 8
 MAX_ORDERED_COMMANDS = 32
 
 
@@ -34,22 +33,6 @@ def _put_latest(q, item) -> bool:  # noqa: ANN001
             except queue.Empty:
                 continue
     return False
-
-
-def _put_fifo(q, item) -> bool:  # noqa: ANN001
-    try:
-        q.put_nowait(item)
-        return True
-    except queue.Full:
-        try:
-            q.get_nowait()
-        except queue.Empty:
-            return False
-        try:
-            q.put_nowait(item)
-            return True
-        except queue.Full:
-            return False
 
 
 def _is_event_command(command: dict[str, object]) -> bool:
@@ -298,12 +281,10 @@ class LabBridge:
         self._telemetry_ready.clear()
         self._tx_wake.clear()
         self._tx_generation.value = 0
-        self._tx_priority_queue = self._mp_context.Queue(
-            maxsize=MAX_PRIORITY_COMMANDS
-        )
-        self._tx_event_queue = self._mp_context.Queue(
-            maxsize=MAX_ORDERED_COMMANDS
-        )
+        # Ordered commands must never be coalesced or evicted. Motion state
+        # uses the separate one-slot queue below.
+        self._tx_priority_queue = self._mp_context.Queue()
+        self._tx_event_queue = self._mp_context.Queue()
         self._tx_state_queue = self._mp_context.Queue(maxsize=1)
         self._rx_queue = self._mp_context.Queue(maxsize=8)
         self._status_queue = self._mp_context.Queue(maxsize=16)
@@ -475,7 +456,7 @@ class LabBridge:
             "gimbal_yaw": 0.0,
         }
         for _ in range(max(1, int(count))):
-            self.send(**neutral)
+            self.send(_event=True, **neutral)
             time.sleep(max(0.0, float(interval)))
 
     def call(self, module: str, method: str, **params: object) -> bool:

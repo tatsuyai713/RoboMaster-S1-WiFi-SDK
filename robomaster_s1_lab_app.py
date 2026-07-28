@@ -76,42 +76,6 @@ def video_decoder_process(
             continue
 
 
-def telemetry_formatter_process(
-    input_queue,
-    output_queue,
-    stop_event,
-) -> None:  # noqa: ANN001
-    while not stop_event.is_set():
-        try:
-            item = input_queue.get(timeout=0.1)
-        except queue.Empty:
-            continue
-        if item is None:
-            break
-        sequence, timestamp_ms, values = item
-        formatted = {}
-        for key, value in values.items():
-            if isinstance(value, float):
-                formatted[key] = f"{value:.3f}"
-            elif value is not None:
-                formatted[key] = str(value)
-        output_item = (
-            int(sequence),
-            int(timestamp_ms),
-            dict(values),
-            formatted,
-        )
-        while True:
-            try:
-                output_queue.put_nowait(output_item)
-                break
-            except queue.Full:
-                try:
-                    output_queue.get_nowait()
-                except queue.Empty:
-                    break
-
-
 class LabApp(tk.Tk):
     def __init__(self, args: argparse.Namespace) -> None:
         super().__init__()
@@ -124,8 +88,15 @@ class LabApp(tk.Tk):
         self.telemetry_job: str | None = None
         self.video_job: str | None = None
         self.closing = False
+        self.connecting = False
+        self.program_starting = False
+        self.program_running = False
+        self.bridge_starting = False
         self.current_action = None
         self.current_action_group: str | None = None
+        self.direct_telemetry_lock = threading.Lock()
+        self.direct_telemetry_cache: dict[str, float] = {}
+        self.pending_telemetry = None
         self.last_dsp_md5: str | None = None
         self.last_lab_guid: str | None = None
         self.last_lab_sign: str | None = None
@@ -134,16 +105,6 @@ class LabApp(tk.Tk):
         self.video_stop = self.mp_context.Event()
         self.video_in = self.mp_context.Queue(maxsize=2048)
         self.video_out = self.mp_context.Queue(maxsize=2)
-        self.telemetry_stop = self.mp_context.Event()
-        self.telemetry_in = self.mp_context.Queue(maxsize=512)
-        self.telemetry_out = self.mp_context.Queue(maxsize=4)
-        self.telemetry_formatter = self.mp_context.Process(
-            target=telemetry_formatter_process,
-            args=(self.telemetry_in, self.telemetry_out, self.telemetry_stop),
-            name="robomaster-lab-telemetry-ui",
-            daemon=True,
-        )
-        self.telemetry_formatter.start()
         self.video_decoder = self.mp_context.Process(
             target=video_decoder_process,
             args=(self.video_in, self.video_out, self.video_stop),
@@ -178,6 +139,12 @@ class LabApp(tk.Tk):
             "vy": tk.StringVar(value="-"),
             "gimbal_pitch": tk.StringVar(value="-"),
             "gimbal_yaw": tk.StringVar(value="-"),
+            "rx_command_seq": tk.StringVar(value="-"),
+            "rx_x": tk.StringVar(value="-"),
+            "rx_gimbal_yaw": tk.StringVar(value="-"),
+            "rx_packets": tk.StringVar(value="-"),
+            "main_loops": tk.StringVar(value="-"),
+            "main_stage": tk.StringVar(value="-"),
         }
 
         self._build_ui()
@@ -237,7 +204,8 @@ class LabApp(tk.Tk):
             self,
             text=(
                 "Steps: 1) Search or enter Robot IP  2) Connect  "
-                "3) Enter Lab  4) select lab/*.dsp  5) Upload  6) Start  7) Start Bridge."
+                "3) Enter Lab  4) select lab/*.dsp  5) Upload  "
+                "6) Start  7) Start Bridge."
             ),
             foreground="#555555",
         )
@@ -306,30 +274,32 @@ class LabApp(tk.Tk):
         ttk.Radiobutton(mode_frame, text="Free", variable=self.robot_mode_var, value="free", command=self.set_robot_mode).pack(side="left")
         ttk.Radiobutton(mode_frame, text="Follow", variable=self.robot_mode_var, value="gimbal_follow", command=self.set_robot_mode).pack(side="left", padx=(8, 0))
 
-        self._command_button(panel, "Forward", 4, 1, "chassis", lambda: self.robot.chassis.drive_speed(x=self.speed_var.get()))
-        self._command_button(panel, "Left", 5, 0, "chassis", lambda: self.robot.chassis.drive_speed(y=-self.speed_var.get()))
+        self._motion_button(panel, "Forward", 4, 1, "chassis", lambda: self.drive_chassis(x=self.speed_var.get()))
+        self._motion_button(panel, "Left", 5, 0, "chassis", lambda: self.drive_chassis(y=-self.speed_var.get()))
         ttk.Button(panel, text="Stop", command=self.send_stop).grid(row=5, column=1, sticky="ew", padx=3, pady=3)
-        self._command_button(panel, "Right", 5, 2, "chassis", lambda: self.robot.chassis.drive_speed(y=self.speed_var.get()))
-        self._command_button(panel, "Back", 6, 1, "chassis", lambda: self.robot.chassis.drive_speed(x=-self.speed_var.get()))
+        self._motion_button(panel, "Right", 5, 2, "chassis", lambda: self.drive_chassis(y=self.speed_var.get()))
+        self._motion_button(panel, "Back", 6, 1, "chassis", lambda: self.drive_chassis(x=-self.speed_var.get()))
 
-        self._command_button(panel, "Turn L", 7, 0, "chassis", lambda: self.robot.chassis.drive_speed(z=-self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
-        self._command_button(panel, "Turn R", 7, 2, "chassis", lambda: self.robot.chassis.drive_speed(z=self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
+        self._motion_button(panel, "Turn L", 7, 0, "chassis", lambda: self.drive_chassis(z=-self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
+        self._motion_button(panel, "Turn R", 7, 2, "chassis", lambda: self.drive_chassis(z=self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
 
-        self._command_button(panel, "Gimbal Up", 8, 1, "gimbal", lambda: self.robot.gimbal.drive_speed(pitch_speed=self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
-        self._command_button(panel, "Gimbal Left", 9, 0, "gimbal", lambda: self.robot.gimbal.drive_speed(yaw_speed=-self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
+        self._motion_button(panel, "Gimbal Up", 8, 1, "gimbal", lambda: self.drive_gimbal(pitch=self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
+        self._motion_button(panel, "Gimbal Left", 9, 0, "gimbal", lambda: self.drive_gimbal(yaw=-self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
         ttk.Button(panel, text="Gimbal Stop", command=self.send_gimbal_stop).grid(row=9, column=1, sticky="ew", padx=3, pady=3)
-        self._command_button(panel, "Gimbal Right", 9, 2, "gimbal", lambda: self.robot.gimbal.drive_speed(yaw_speed=self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
-        self._command_button(panel, "Gimbal Down", 10, 1, "gimbal", lambda: self.robot.gimbal.drive_speed(pitch_speed=-self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
+        self._motion_button(panel, "Gimbal Right", 9, 2, "gimbal", lambda: self.drive_gimbal(yaw=self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
+        self._motion_button(panel, "Gimbal Down", 10, 1, "gimbal", lambda: self.drive_gimbal(pitch=-self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
 
         ttk.Button(panel, text="LED GUN", command=lambda: self.fire("led")).grid(row=11, column=0, columnspan=1, sticky="ew", padx=3, pady=(10, 3))
         ttk.Button(panel, text="Physical GUN", command=lambda: self.fire("physical")).grid(row=11, column=1, columnspan=2, sticky="ew", padx=3, pady=(10, 3))
         return panel
 
-    def _command_button(self, parent: ttk.Frame, text: str, row: int, column: int, group: str, command_factory) -> None:  # noqa: ANN001
+    def _motion_button(self, parent, text, row, column, group, action) -> None:  # noqa: ANN001
         button = ttk.Button(parent, text=text)
         button.grid(row=row, column=column, sticky="ew", padx=3, pady=3)
-        button.bind("<ButtonPress-1>", lambda _event: self.begin_command(group, command_factory))
-        button.bind("<ButtonRelease-1>", self._end_current_command)
+        button.bind(
+            "<ButtonPress-1>",
+            lambda _event: self.begin_command(group, action),
+        )
 
     def _build_telemetry_panel(self, parent: ttk.Frame) -> ttk.LabelFrame:
         panel = ttk.LabelFrame(parent, text="Lab Telemetry", padding=8)
@@ -414,25 +384,36 @@ class LabApp(tk.Tk):
         if self.robot is None or not self.robot.connected:
             messagebox.showerror("Start", "Connect to the robot before starting the Lab program")
             return
+        if self.program_starting:
+            return
         if not self.last_dsp_md5:
             messagebox.showerror("Start", "Upload the Lab program before pressing Start")
             return
-        self.status_var.set("Starting LAB-SDK bridge...")
+        self.program_starting = True
+        self.status_var.set("Starting Lab program...")
         threading.Thread(target=self._start_lab_worker, daemon=True).start()
 
     def _start_lab_worker(self) -> None:
         try:
             if self.robot is None:
                 raise RuntimeError("Connect to the robot before starting the Lab program")
-            self.robot.start_lab_bridge()
-            self.bridge = self.robot.bridge
+            self.robot.start_lab_program()
         except Exception as exc:
             message = str(exc)
-            self.after(0, lambda: messagebox.showerror("Start", message))
-            self.after(0, lambda: self.status_var.set("Start failed"))
+            self.after(0, lambda: self._lab_program_start_failed(message))
             return
-        self.after(0, lambda: self.status_var.set("LAB-SDK bridge started. Press Start Bridge."))
-        self.after(0, lambda: self.log("[lab] LAB-SDK Robot.start_lab_bridge completed"))
+        self.after(0, self._lab_program_started)
+
+    def _lab_program_started(self) -> None:
+        self.program_starting = False
+        self.program_running = True
+        self.status_var.set("Lab program started")
+        self.log("[lab] program started")
+
+    def _lab_program_start_failed(self, message: str) -> None:
+        self.program_starting = False
+        messagebox.showerror("Start", message)
+        self.status_var.set("Start failed")
 
     def stop_lab_program(self) -> None:
         if self.robot is None or not self.robot.connected:
@@ -444,84 +425,115 @@ class LabApp(tk.Tk):
             messagebox.showerror("Stop", str(exc))
             self.status_var.set("Stop failed")
             return
+        self.program_running = False
         self.status_var.set("Lab program stopped")
         self.log("[lab] stop command sent: cmd=0x3f/0x04 payload=000300, cmd=0x3f/0x77 payload=010300")
 
     def connect(self) -> None:
-        if self.robot is not None and self.robot.connected:
+        if self.connecting or (self.robot is not None and self.robot.connected):
             return
+        settings = {
+            "appid": self.appid_var.get(),
+            "robot_ip": self.robot_ip_var.get().strip(),
+            "local_ip": self.local_ip_var.get(),
+            "control_port": self.control_port_var.get(),
+            "telemetry_port": self.telemetry_port_var.get(),
+            "debug": self.debug_var.get(),
+        }
+        self.connecting = True
         self.status_var.set("Connecting...")
-        threading.Thread(target=self._connect_worker, daemon=True).start()
+        threading.Thread(
+            target=self._connect_worker,
+            args=(settings,),
+            daemon=True,
+        ).start()
 
-    def _connect_worker(self) -> None:
+    def _connect_worker(self, settings: dict) -> None:
         try:
-            lab_robot = lab_gui.Robot(
-                appid=self.appid_var.get(),
-                robot_ip=self.robot_ip_var.get().strip(),
-                local_ip=self.local_ip_var.get(),
-                debug=self.debug_var.get(),
-            )
+            lab_robot = lab_gui.Robot(**settings)
             lab_robot.on("video", self.on_h264)
             lab_robot.on("telemetry", self.queue_telemetry)
-            lab_robot.initialize(auto_lab=False)
-            self.robot = lab_robot
-            if lab_robot.robot_ip:
-                self.robot_ip_var.set(lab_robot.robot_ip)
+            lab_robot.base.on("odometry", self.queue_odometry)
+            lab_robot.initialize()
         except Exception as exc:
-            self.after(0, lambda: messagebox.showerror("Connect", str(exc)))
-            self.after(0, lambda: self.status_var.set("Disconnected"))
+            message = str(exc)
+            self.after(0, lambda: self._connect_failed(message))
             return
-        self.after(0, lambda: self.status_var.set("Connected. Open Lab in the RoboMaster App, then upload/start the Lab program."))
-        self.after(0, lambda: self.log("[connect] robot connection established"))
+        self.after(0, lambda: self._connected(lab_robot))
+
+    def _connected(self, lab_robot: lab_gui.Robot) -> None:
+        self.connecting = False
+        self.robot = lab_robot
+        if lab_robot.robot_ip:
+            self.robot_ip_var.set(lab_robot.robot_ip)
+        self.status_var.set("Connected. Enter Lab, upload, then start the Lab program.")
+        self.log("[connect] robot connection established")
+
+    def _connect_failed(self, message: str) -> None:
+        self.connecting = False
+        messagebox.showerror("Connect", message)
+        self.status_var.set("Disconnected")
 
     def disconnect(self) -> None:
+        if self.bridge is not None and not self.closing:
+            messagebox.showerror("Disconnect", "Stop Bridge before disconnecting")
+            return
         if self.robot is not None:
             try:
                 self.robot.close()
             except Exception as exc:
                 self.log(f"[disconnect] {exc}")
         self.robot = None
+        self.program_running = False
         self.status_var.set("Disconnected")
 
     def start_bridge(self) -> None:
+        if self.robot is None or not self.robot.connected:
+            messagebox.showerror("Start Bridge", "Connect and start the Lab program first")
+            return
+        if not self.program_running:
+            messagebox.showerror("Start Bridge", "Start the Lab program before starting the Host bridge")
+            return
+        if self.bridge_starting or self.bridge is not None:
+            return
+        self.bridge_starting = True
+        self.status_var.set("Starting Host bridge...")
+        threading.Thread(target=self._start_bridge_worker, daemon=True).start()
+
+    def _start_bridge_worker(self) -> None:
         try:
             if self.robot is None:
-                raise RuntimeError("Connect to the robot before starting the bridge")
-            self.bridge = self.robot.bridge
-            if self.bridge.last_telemetry is None:
-                raise RuntimeError("LAB-SDK bridge has not received telemetry")
-            self.current_action = None
-            self.current_action_group = None
-            if self.control_job is not None:
-                self.after_cancel(self.control_job)
-                self.control_job = None
+                raise RuntimeError("Robot is not connected")
+            self.robot.start_lab_bridge()
+            bridge = self.robot.bridge
         except Exception as exc:
-            messagebox.showerror("Start Bridge", str(exc))
-            self.status_var.set("Bridge stopped")
+            message = str(exc)
+            self.after(0, lambda: self._host_bridge_start_failed(message))
             return
+        self.after(0, lambda: self._host_bridge_started(bridge))
+
+    def _host_bridge_started(self, bridge) -> None:  # noqa: ANN001
+        self.bridge_starting = False
+        self.bridge = bridge
         self.status_var.set("Host bridge running")
         self.log(
-            f"[bridge] host UDP tx -> {self.robot_ip_var.get().strip()}:{self.control_port_var.get()} "
+            f"[bridge] started tx={self.robot_ip_var.get().strip()}:{self.control_port_var.get()} "
             f"rx=0.0.0.0:{self.telemetry_port_var.get()} "
-            f"pids={self.bridge.worker_pids} "
-            f"telemetry_pid={self.telemetry_formatter.pid} "
-            f"video_pid={self.video_decoder.pid}"
+            f"pids={bridge.worker_pids}"
         )
 
+    def _host_bridge_start_failed(self, message: str) -> None:
+        self.bridge_starting = False
+        messagebox.showerror("Start Bridge", message)
+        self.status_var.set("Bridge stopped")
+
     def stop_bridge(self) -> None:
-        self.current_action = None
-        self.current_action_group = None
-        if self.control_job is not None:
-            self.after_cancel(self.control_job)
-            self.control_job = None
+        if self.bridge_starting:
+            return
+        self._stop_motion_repeat()
         if self.robot is not None:
             try:
-                self.robot.stop_command_stream()
-            except Exception as exc:
-                self.log(f"[bridge] command stream stop error: {exc}")
-        if self.bridge is not None:
-            try:
-                self.bridge.close()
+                self.robot.stop_lab_bridge()
             except Exception as exc:
                 self.log(f"[bridge] stop error: {exc}")
         self.bridge = None
@@ -530,44 +542,55 @@ class LabApp(tk.Tk):
     def begin_command(self, group: str, action) -> None:  # noqa: ANN001
         if self.robot is None or self.bridge is None:
             return
-        previous_group = self.current_action_group
-        if self.control_job is not None:
-            self.after_cancel(self.control_job)
-            self.control_job = None
-        if previous_group is not None and previous_group != group:
-            self._stop_action_group(previous_group)
+        self._stop_motion_repeat()
         self.current_action_group = group
         self.current_action = action
-        self._send_current_command()
-
-    def _send_current_command(self) -> None:
-        self.control_job = None
-        if self.robot is not None and self.bridge is not None and self.current_action is not None:
-            try:
-                self.current_action()
-            except Exception as exc:
-                self.log(f"[tx] {exc}")
+        try:
+            action()
+        except Exception as exc:
+            self.log(f"[motion] {exc}")
+            self._stop_motion_repeat()
 
     def _end_current_command(self, _event=None) -> None:  # noqa: ANN001
         group = self.current_action_group
+        self._stop_motion_repeat()
+        if group == "chassis":
+            self.drive_chassis()
+        elif group == "gimbal":
+            self.drive_gimbal()
+
+    def _stop_motion_repeat(self) -> None:
         self.current_action = None
         self.current_action_group = None
         if self.control_job is not None:
-            self.after_cancel(self.control_job)
+            try:
+                self.after_cancel(self.control_job)
+            except tk.TclError:
+                pass
             self.control_job = None
-        if group is not None:
-            self._stop_action_group(group)
 
-    def _stop_action_group(self, group: str) -> None:
+    def drive_chassis(self, x: float = 0.0, y: float = 0.0, z: float = 0.0) -> None:
         if self.robot is None or self.bridge is None:
             return
         try:
-            if group == "chassis":
-                self.robot.chassis.stop()
-            elif group == "gimbal":
-                self.robot.gimbal.stop()
+            accepted = self.robot.chassis.drive_speed(x=x, y=y, z=z)
+            if not accepted:
+                self.log("[chassis] command rejected")
         except Exception as exc:
-            self.log(f"[{group}-stop] {exc}")
+            self.log(f"[chassis] {exc}")
+
+    def drive_gimbal(self, pitch: float = 0.0, yaw: float = 0.0) -> None:
+        if self.robot is None or self.bridge is None:
+            return
+        try:
+            accepted = self.robot.gimbal.drive_speed(
+                pitch_speed=pitch,
+                yaw_speed=yaw,
+            )
+            if not accepted:
+                self.log("[gimbal] command rejected")
+        except Exception as exc:
+            self.log(f"[gimbal] {exc}")
 
     def send_stop(self) -> None:
         if self.current_action_group == "chassis":
@@ -578,7 +601,7 @@ class LabApp(tk.Tk):
                 self.control_job = None
         if self.robot is not None and self.bridge is not None:
             try:
-                self.robot.chassis.stop()
+                self.robot.chassis.drive_speed(x=0.0, y=0.0, z=0.0)
             except Exception as exc:
                 self.log(f"[chassis-stop] {exc}")
 
@@ -591,7 +614,10 @@ class LabApp(tk.Tk):
                 self.control_job = None
         if self.robot is not None and self.bridge is not None:
             try:
-                self.robot.gimbal.stop()
+                self.robot.gimbal.drive_speed(
+                    pitch_speed=0.0,
+                    yaw_speed=0.0,
+                )
             except Exception as exc:
                 self.log(f"[gimbal-stop] {exc}")
 
@@ -614,34 +640,40 @@ class LabApp(tk.Tk):
             self.log(f"[fire] {exc}")
 
     def queue_telemetry(self, value) -> None:  # noqa: ANN001
-        item = (
-            int(value.sequence),
-            int(value.timestamp_ms),
-            dict(value.values),
-        )
-        try:
-            self.telemetry_in.put_nowait(item)
-        except queue.Full:
-            try:
-                self.telemetry_in.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self.telemetry_in.put_nowait(item)
-            except queue.Full:
-                pass
+        values = dict(value.values)
+        with self.direct_telemetry_lock:
+            values.update(self.direct_telemetry_cache)
+            self.pending_telemetry = (
+                int(value.sequence),
+                int(value.timestamp_ms),
+                values,
+            )
+
+    def queue_odometry(self, value) -> None:  # noqa: ANN001
+        floats = value.floats
+        update = {
+            "x": floats[0] if len(floats) > 0 else 0.0,
+            "y": floats[1] if len(floats) > 1 else 0.0,
+            "yaw": value.heading_like if value.heading_like is not None else 0.0,
+            "vx": floats[2] if len(floats) > 2 else 0.0,
+            "vy": floats[3] if len(floats) > 3 else 0.0,
+        }
+        with self.direct_telemetry_lock:
+            self.direct_telemetry_cache.update(update)
 
     def _poll_telemetry(self) -> None:
         if self.closing:
             return
-        latest = None
-        while True:
-            try:
-                latest = self.telemetry_out.get_nowait()
-            except queue.Empty:
-                break
+        with self.direct_telemetry_lock:
+            latest = self.pending_telemetry
+            self.pending_telemetry = None
         if latest is not None:
-            sequence, timestamp_ms, values, formatted = latest
+            sequence, timestamp_ms, values = latest
+            formatted = {
+                key: f"{item:.3f}" if isinstance(item, float) else str(item)
+                for key, item in values.items()
+                if item is not None
+            }
             telemetry = lab_gui.LabTelemetry(
                 sequence=sequence,
                 timestamp_ms=timestamp_ms,
@@ -717,15 +749,6 @@ class LabApp(tk.Tk):
         self.video_job = None
         self.control_job = None
         self.disconnect()
-        self.telemetry_stop.set()
-        try:
-            self.telemetry_in.put_nowait(None)
-        except queue.Full:
-            pass
-        self.telemetry_formatter.join(timeout=2.0)
-        if self.telemetry_formatter.is_alive():
-            self.telemetry_formatter.terminate()
-            self.telemetry_formatter.join(timeout=1.0)
         self.video_stop.set()
         try:
             self.video_in.put_nowait(None)
@@ -736,8 +759,6 @@ class LabApp(tk.Tk):
             self.video_decoder.terminate()
             self.video_decoder.join(timeout=1.0)
         for process_queue in (
-            self.telemetry_in,
-            self.telemetry_out,
             self.video_in,
             self.video_out,
         ):

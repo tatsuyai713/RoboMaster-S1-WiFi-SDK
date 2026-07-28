@@ -8,6 +8,11 @@ from robomaster_s1_lab_app import LabApp
 class _Component:
     def __init__(self) -> None:
         self.stop_count = 0
+        self.commands = []
+
+    def drive_speed(self, **values) -> bool:
+        self.commands.append(values)
+        return True
 
     def stop(self) -> None:
         self.stop_count += 1
@@ -28,24 +33,63 @@ class LabGuiMotionTests(unittest.TestCase):
         app.current_action = None
         app.current_action_group = None
         app.log = lambda _message: None
+        app.scheduled = []
+        app.cancelled = []
+        app.after = lambda delay, callback: app.scheduled.append((delay, callback)) or "job"
+        app.after_cancel = lambda job: app.cancelled.append(job)
         return app
 
-    def test_press_sets_state_once_and_release_stops_only_that_group(self) -> None:
+    def test_chassis_and_gimbal_commands_are_independent(self) -> None:
         app = self.make_app()
-        calls = []
-        app.begin_command("gimbal", lambda: calls.append("gimbal"))
-        self.assertEqual(calls, ["gimbal"])
-        self.assertIsNone(app.control_job)
-
-        app._end_current_command()
-        self.assertEqual(app.robot.gimbal.stop_count, 1)
+        app.drive_gimbal(yaw=12.0)
+        app.drive_chassis(x=0.2)
+        self.assertEqual(
+            app.robot.gimbal.commands,
+            [{"pitch_speed": 0.0, "yaw_speed": 12.0}],
+        )
+        self.assertEqual(
+            app.robot.chassis.commands,
+            [{"x": 0.2, "y": 0.0, "z": 0.0}],
+        )
+        self.assertEqual(app.robot.gimbal.stop_count, 0)
         self.assertEqual(app.robot.chassis.stop_count, 0)
 
-    def test_switching_groups_stops_previous_motion(self) -> None:
+    def test_release_sets_only_chassis_velocity_to_zero(self) -> None:
         app = self.make_app()
-        app.begin_command("gimbal", lambda: None)
-        app.begin_command("chassis", lambda: None)
-        self.assertEqual(app.robot.gimbal.stop_count, 1)
+
+        app.begin_command("chassis", lambda: app.drive_chassis(x=0.2))
+
+        self.assertEqual(app.robot.chassis.commands, [{"x": 0.2, "y": 0.0, "z": 0.0}])
+        self.assertEqual(app.scheduled, [])
+
+        app._end_current_command()
+
+        self.assertEqual(
+            app.robot.chassis.commands,
+            [
+                {"x": 0.2, "y": 0.0, "z": 0.0},
+                {"x": 0.0, "y": 0.0, "z": 0.0},
+            ],
+        )
+        self.assertEqual(app.robot.chassis.stop_count, 0)
+        self.assertEqual(app.robot.gimbal.stop_count, 0)
+        self.assertIsNone(app.current_action)
+        self.assertIsNone(app.current_action_group)
+
+    def test_gimbal_release_sets_only_gimbal_velocity_to_zero(self) -> None:
+        app = self.make_app()
+
+        app.begin_command("gimbal", lambda: app.drive_gimbal(yaw=12.0))
+        app._end_current_command()
+
+        self.assertEqual(
+            app.robot.gimbal.commands,
+            [
+                {"pitch_speed": 0.0, "yaw_speed": 12.0},
+                {"pitch_speed": 0.0, "yaw_speed": 0.0},
+            ],
+        )
+        self.assertEqual(app.robot.gimbal.stop_count, 0)
         self.assertEqual(app.robot.chassis.stop_count, 0)
 
 

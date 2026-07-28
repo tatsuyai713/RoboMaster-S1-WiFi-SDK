@@ -7,7 +7,10 @@ import argparse
 from collections import Counter
 import multiprocessing as mp
 from pathlib import Path
+import json
+import socket
 import sys
+import threading
 import time
 import tkinter as tk
 
@@ -46,14 +49,18 @@ def main() -> int:
     parser.add_argument("--control-port", type=int, default=40923)
     parser.add_argument("--telemetry-port", type=int, default=40924)
     parser.add_argument("--duration", type=float, default=35.0)
+    parser.add_argument("--speed", type=float, default=0.05)
+    parser.add_argument("--gimbal-speed", type=float, default=0.05)
+    parser.add_argument("--hold-ms", type=int, default=150)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--direct-diagnostic", action="store_true")
     args = parser.parse_args()
 
     app = LabApp(args)
     app.program_var.set("robomaster_s1_lab_control_bridge.dsp")
     app.on_program_selected()
-    app.speed_var.set(0.05)
-    app.gimbal_var.set(0.05)
+    app.speed_var.set(args.speed)
+    app.gimbal_var.set(args.gimbal_speed)
 
     raw_samples: list[tuple[float, object]] = []
     gui_samples: list[tuple[float, object]] = []
@@ -108,13 +115,36 @@ def main() -> int:
         else:
             gimbal_stopped_at = time.monotonic()
 
+    def send_direct(command: dict[str, float], duration: float) -> None:
+        if not args.direct_diagnostic or app.bridge is None:
+            return
+        payload = dict(command)
+        payload["session_id"] = app.bridge.session_id
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        neutral = dict(command)
+        for key in command:
+            neutral[key] = 0.0
+        neutral["session_id"] = app.bridge.session_id
+        neutral_encoded = json.dumps(neutral, separators=(",", ":")).encode("utf-8")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            deadline = time.monotonic() + duration
+            while time.monotonic() < deadline:
+                sock.sendto(encoded, (args.robot_ip, args.control_port))
+                time.sleep(0.02)
+            sock.sendto(neutral_encoded, (args.robot_ip, args.control_port))
+
     def press_gimbal() -> None:
         nonlocal gimbal_started_at
         try:
             button = find_button(app, "Gimbal Right")
             gimbal_started_at = time.monotonic()
             button.event_generate("<ButtonPress-1>", x=5, y=5)
-            app.after(150, lambda: release_button(button, "gimbal"))
+            threading.Thread(
+                target=send_direct,
+                args=({"gimbal_pitch": 0.0, "gimbal_yaw": args.gimbal_speed}, args.hold_ms / 1000.0),
+                daemon=True,
+            ).start()
+            app.after(args.hold_ms, lambda: release_button(button, "gimbal"))
         except Exception as exc:
             fail(f"gimbal GUI event failed: {exc}")
 
@@ -124,18 +154,25 @@ def main() -> int:
             button = find_button(app, "Forward")
             forward_started_at = time.monotonic()
             button.event_generate("<ButtonPress-1>", x=5, y=5)
-            app.after(150, lambda: release_button(button, "forward"))
+            threading.Thread(
+                target=send_direct,
+                args=({"x": args.speed, "y": 0.0, "z": 0.0}, args.hold_ms / 1000.0),
+                daemon=True,
+            ).start()
+            app.after(args.hold_ms, lambda: release_button(button, "forward"))
             app.after(3000, press_gimbal)
         except Exception as exc:
             fail(f"forward GUI event failed: {exc}")
 
-    def start_bridge() -> None:
+    def bridge_ready(deadline: float) -> None:
         nonlocal bridge_started_at
-        try:
-            app.start_bridge()
-            if app.bridge is None:
-                fail("Start Bridge did not create a bridge")
+        if app.bridge is None or app.bridge.last_telemetry is None:
+            if time.monotonic() >= deadline:
+                fail("Start Bridge timed out")
                 return
+            app.after(100, lambda: bridge_ready(deadline))
+            return
+        try:
             app.robot.on(
                 "telemetry",
                 lambda value: raw_samples.append((time.monotonic(), value)),
@@ -149,6 +186,13 @@ def main() -> int:
             )
             app.after(3000, press_forward)
             app.after(int(args.duration * 1000), finish)
+        except Exception as exc:
+            fail(f"Start Bridge failed: {exc}")
+
+    def start_bridge() -> None:
+        try:
+            app.start_bridge()
+            app.after(100, lambda: bridge_ready(time.monotonic() + 10.0))
         except Exception as exc:
             fail(f"Start Bridge failed: {exc}")
 
@@ -176,11 +220,7 @@ def main() -> int:
         app.after(100, lambda: wait_uploaded(deadline))
 
     def wait_sdk_started(deadline: float) -> None:
-        if (
-            app.robot is not None
-            and app.bridge is app.robot.bridge
-            and app.bridge.last_telemetry is not None
-        ):
+        if app.status_var.get() == "Lab program started":
             print("GUI_LAB_SDK_STARTED", flush=True)
             start_bridge()
             return
@@ -308,6 +348,43 @@ def main() -> int:
         flush=True,
     )
     print("RESULT", f"field_counts={dict(field_counts)}", flush=True)
+    received_command_sequences = [
+        int(value)
+        for _, sample in raw_samples
+        if (value := getattr(sample, "values", {}).get("rx_command_seq")) is not None
+    ]
+    received_x = [
+        float(value)
+        for _, sample in raw_samples
+        if (value := getattr(sample, "values", {}).get("rx_x")) is not None
+    ]
+    received_gimbal_yaw = [
+        float(value)
+        for _, sample in raw_samples
+        if (value := getattr(sample, "values", {}).get("rx_gimbal_yaw")) is not None
+    ]
+    applied_x = [
+        float(value)
+        for _, sample in raw_samples
+        if (value := getattr(sample, "values", {}).get("applied_x")) is not None
+    ]
+    applied_gimbal_yaw = [
+        float(value)
+        for _, sample in raw_samples
+        if (value := getattr(sample, "values", {}).get("applied_gimbal_yaw")) is not None
+    ]
+    print(
+        "RESULT",
+        f"rx_command_seq_max={max(received_command_sequences, default=-1)}",
+        f"rx_x_peak={max(received_x, key=abs) if received_x else None}",
+        f"rx_gimbal_yaw_peak={max(received_gimbal_yaw, key=abs) if received_gimbal_yaw else None}",
+        f"applied_x_peak={max(applied_x, key=abs) if applied_x else None}",
+        f"applied_gimbal_yaw_peak={max(applied_gimbal_yaw, key=abs) if applied_gimbal_yaw else None}",
+        f"rx_packets_max={max((int(getattr(sample, 'values', {}).get('rx_packets', 0)) for _, sample in raw_samples), default=0)}",
+        f"main_loops_max={max((int(getattr(sample, 'values', {}).get('main_loops', 0)) for _, sample in raw_samples), default=0)}",
+        f"main_stage_last={int(getattr(raw_samples[-1][1], 'values', {}).get('main_stage', 0)) if raw_samples else 0}",
+        flush=True,
+    )
     print(
         "RESULT",
         f"baseline_vx={baseline_vx}",
@@ -315,6 +392,33 @@ def main() -> int:
         f"gimbal_yaw_delta={gimbal_delta}",
         flush=True,
     )
+    timing_keys = (
+        "read_x_ms",
+        "read_y_ms",
+        "read_yaw_ms",
+        "read_vx_ms",
+        "read_vy_ms",
+        "read_gimbal_yaw_ms",
+        "read_gimbal_pitch_ms",
+        "sample_chassis_ms",
+        "sample_gimbal_ms",
+        "sample_total_ms",
+        "telemetry_loop_ms",
+        "telemetry_build_ms",
+        "telemetry_send_ms",
+    )
+    timing_max = {
+        key: max(
+            (
+                float(value)
+                for _, sample in raw_samples
+                if (value := getattr(sample, "values", {}).get(key)) is not None
+            ),
+            default=-1,
+        )
+        for key in timing_keys
+    }
+    print("RESULT", f"telemetry_getter_max_ms={timing_max}", flush=True)
     for error in errors:
         print("ERROR", error, flush=True)
 
@@ -326,7 +430,20 @@ def main() -> int:
         and gimbal_started_at > forward_stopped_at
         and gimbal_stopped_at > gimbal_started_at
     )
-    ok = not errors and telemetry_ok and fields_ok and command_path_ok
+    chassis_motion_ok = (
+        baseline_vx is not None
+        and peak_vx is not None
+        and abs(peak_vx - baseline_vx) >= 0.01
+    )
+    gimbal_motion_ok = gimbal_delta is not None and abs(gimbal_delta) >= 0.5
+    ok = (
+        not errors
+        and telemetry_ok
+        and fields_ok
+        and command_path_ok
+        and chassis_motion_ok
+        and gimbal_motion_ok
+    )
     print(f"VERDICT {'PASS' if ok else 'FAIL'}", flush=True)
     return 0 if ok else 1
 

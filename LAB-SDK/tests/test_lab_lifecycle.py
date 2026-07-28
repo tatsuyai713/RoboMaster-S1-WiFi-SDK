@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 from robomaster_lab_sdk.config import LabSdkConfig
 from robomaster_lab_sdk.robot import Robot
@@ -67,25 +67,20 @@ class LabLifecycleTests(unittest.TestCase):
         robot = Robot(config=zero_delay_config())
         self.assertTrue(robot.bridge.require_session_id)
 
-    def test_initialize_orders_connect_lab_upload_and_start(self) -> None:
+    def test_initialize_only_connects(self) -> None:
         calls = []
-        robot = Robot(
-            config=zero_delay_config(
-                connect_settle_sec=0.11,
-                lab_mode_settle_sec=0.22,
-                upload_settle_sec=0.33,
-            )
-        )
+        robot = Robot(config=zero_delay_config())
         robot.base = _Base(calls)
         robot.bridge = SimpleNamespace(robot_ip="")
         robot.enter_lab = lambda: calls.append("lab")
         robot.upload_lab_bridge = lambda: calls.append("upload")
-        robot.start_lab_bridge = lambda: calls.append("start")
+        robot.start_lab_program = lambda: calls.append("program")
+        robot.start_lab_bridge = lambda: calls.append("bridge")
 
         with patch("robomaster_lab_sdk.robot.time.sleep") as sleep:
-            self.assertTrue(robot.initialize())
-        self.assertEqual(calls, ["connect", "lab", "upload", "start"])
-        self.assertEqual(sleep.call_args_list, [call(0.11), call(0.22), call(0.33)])
+            self.assertTrue(robot.initialize(auto_lab=True))
+        self.assertEqual(calls, ["connect"])
+        sleep.assert_not_called()
 
     def test_bridge_readiness_probe_primes_before_requesting_telemetry(self) -> None:
         robot = object.__new__(Robot)
