@@ -13,7 +13,7 @@ DJI公式RoboMaster Python SDKのAPI形状を、RoboMaster S1のWindows App互�
 - DUSS frame、CRC、session、tick、sequenceの動的生成
 - Solo modeのenter/keepalive/exit
 - chassis、gimbal、GUN、LED制御
-- H.264 raw payload、Opus音声、48 kHz mono PCM decode・WAV録音
+- H.264映像の低遅延decode、Opus音声、48 kHz mono PCM decode・WAV録音
 - S1→Host音声受信とHost microphone/audio file→S1音声送信
 - gimbal、odometry、status、armor telemetry callback
 - S1 App固有のvideo、speed、voice、volume、auto-sleep、poweroff設定
@@ -53,6 +53,37 @@ python -m pip install ./SDK
 python -m pip install "./SDK[app]"
 ```
 
+SDK Appは次のコマンドで起動します。`Search`は
+`robomaster.conn.scan_robot_ip_list()`を使用してS1のbroadcastを検索し、検出したIPを
+Robot IP欄へ表示します。複数台を検出した場合はコンボボックスから選択できます。
+
+```powershell
+$env:PYTHONPATH = ".;.\SDK"
+python .\robomaster_s1_sdk_app.py
+```
+
+### SDK AppのAPI境界
+
+`robomaster_s1_sdk_app.py`は実機packetを直接生成せず、すべて選択中の
+`robomaster` SDK packageを経由します。ただし、DJI公式SDKに存在しないS1 SOLO固有機能は
+`robomaster_s1_sdk`の拡張APIです。
+
+| App機能 | 呼び出すAPI | 区分 |
+|---|---|---|
+| 接続/切断 | `robot.Robot.initialize/close` | DJI公式互換 |
+| シャシー速度 | `robot.chassis.drive_speed` | DJI公式互換 |
+| ジンバル速度 | `robot.gimbal.drive_speed` | DJI公式互換 |
+| GUN発射 | `robot.blaster.fire(fire_type, times)` | DJI公式互換 |
+| LED | `robot.led.set_led` | DJI公式互換 |
+| 映像 | `robot.camera.start_video_stream/read_video_frame/stop_video_stream` | DJI公式互換 |
+| SOLO開始 | `robot.set_robot_mode("free")` | DJI公式互換APIをS1 SOLOへmapping |
+| SOLO退出 | `robot.exit_solo` | S1拡張 |
+| 機体検索 | `robomaster.conn.scan_robot_ip_list` | connection helper |
+| GUN種別UI | Hostで`ir/water`を保持し、次回`blaster.fire`へ渡す | 公式APIに事前選択APIなし |
+| video/voice/speed設定 | `robot.settings.*` | Windows App capture由来S1拡張 |
+| Host microphone送信 | `robot.audio.*` | S1拡張 |
+| raw telemetry/debug event | `robot.on` | S1拡張 |
+
 `LAB-SDK`も同名の`robomaster`互換packageを持つため、両SDKをinstallする場合は仮想環境を分けることを推奨します。
 
 ## ROS 2
@@ -86,7 +117,8 @@ s1_robot = robot.Robot(
     robot_ip="",       # 空ならbroadcast/claimから解決
     local_ip="0.0.0.0",
 )
-s1_robot.initialize(conn_type="sta", proto_type="udp", enter_solo=True)
+s1_robot.initialize(conn_type="sta", proto_type="udp")
+s1_robot.enter_solo()
 
 try:
     s1_robot.chassis.drive_speed(x=0.3, y=0.0, z=0.0)
@@ -144,7 +176,7 @@ with Robot(appid="b6359877") as s1:
 
 | API | 状態 | 実際の挙動 |
 |---|---:|---|
-| `initialize(conn_type, proto_type, sn, enter_solo, timeout)` | 部分対応 | AppID claim、control session、receive loop開始 |
+| `initialize(conn_type, proto_type, sn)` | 対応 | 公式signature。AppID claim、control session、receive loop開始 |
 | `close()` | 対応 | Solo退出、thread/socket終了 |
 | `enter_solo()` / `exit_solo()` | S1固有 | App互換state sequenceを送信 |
 | `set_robot_mode(mode)` | 部分対応 | free/lead系はSolo、idle/off系はSolo退出へ集約 |
@@ -199,10 +231,11 @@ with Robot(appid="b6359877") as s1:
 
 | API | 状態 | 備考 |
 |---|---:|---|
-| `camera.start_video_stream(resolution=...)` | 部分対応 | 解像度設定。受信loop自体はbase connectionが管理 |
-| `camera.read_video_frame()` | 対応 | decode前のH.264 payload bytes |
-| `camera.stop_video_stream()` | placeholder | `True`を返すのみ |
-| `camera.read_cv2_image()` | 未対応 | app側decodeを使用 |
+| `camera.start_video_stream(display, resolution)` | 対応 | 解像度設定、低遅延H.264 decoder開始 |
+| `camera.read_video_frame(timeout, strategy)` | 対応 | decode済みPyAV `VideoFrame` |
+| `camera.stop_video_stream()` | 対応 | Host側decoderを停止 |
+| `camera.read_cv2_image(timeout, strategy)` | 対応 | BGR NumPy画像 |
+| `camera.read_h264_chunk()` | S1固有 | decode前H.264断片。decoderとは独立した有界queue |
 | `camera.start_audio_stream()` | 対応 | robot audio RX request、Opus受信開始 |
 | `camera.read_audio_opus()` | S1固有 | decode前のOpus packet |
 | `camera.read_audio_frame()` | 対応 | 48 kHz mono signed-16 PCM |
@@ -319,7 +352,8 @@ S1固有の`robot.settings`:
 
 - 対応firmwareを固定・自動判定していません。
 - `conn_type`/`proto_type`は公式signature互換であり、TCP/AP/RNDISを実装するものではありません。
-- H.264 image decodeはGUI/ROS側です。Opus audioはSDK coreで48 kHz mono signed-16 PCMへdecodeします。
+- `camera.read_video_frame()`はSDK coreでdecodeしたPyAV `VideoFrame`を返し、
+  `camera.read_cv2_image()`はBGR NumPy画像を返します。最新フレーム優先の有界queueで遅延蓄積を防ぎます。
 - Action objectは公式形状のstate/wait/abortを持ちますが、実機progress/result pushは取得しません。
 - callback exceptionは捕捉してdebug logへ記録します。callback自体の再試行はしません。
 - 実機検証なしのpacket推測は送信しない方針ですが、capture由来commandにもfirmware差の可能性があります。

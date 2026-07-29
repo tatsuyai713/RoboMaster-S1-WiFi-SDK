@@ -45,7 +45,9 @@ class Blaster:
             else:
                 raise ValueError("fire_type must be 'water' or 'ir'")
         for _ in range(max(1, int(times))):
-            self._robot.fire()
+            # Unified uses the same controller trigger sequence for both
+            # modes. IR/GEL behavior is selected by the configuration above.
+            self._robot.fire_led_gun()
         return True
 
     def set_led(self, brightness: int = 255, effect: str = "on") -> bool:

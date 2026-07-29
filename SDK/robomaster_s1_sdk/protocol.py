@@ -75,11 +75,11 @@ def build_gimbal_velocity_payload(pitch: float, yaw: float) -> bytes:
 
 
 def looks_like_video_fragment(payload: bytes) -> bool:
-    if len(payload) < 28:
+    if len(payload) <= 20:
         return False
-    if payload[0] & 0x80 == 0:
-        return False
-    return payload[2:4] != b"\x00\x00" and payload[20:24] != b"\x55\x00\x00\x00"
+    # Bytes 0..1 encode the outer packet length. Short final fragments can
+    # therefore have bit 7 clear in byte 0. Video is carried on channel 0x02.
+    return payload[2:4] != b"\x00\x00" and payload[6] == 0x02
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,18 @@ class Robot(_S1Robot):
     keyword arguments.
     """
 
+    def initialize(
+        self,
+        conn_type: str = "ap",
+        proto_type: str = "udp",
+        sn: str | None = None,
+    ) -> bool:
+        return super().initialize(
+            conn_type=conn_type,
+            proto_type=proto_type,
+            sn=sn,
+        )
+
 
 class Drone:
     def __init__(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003

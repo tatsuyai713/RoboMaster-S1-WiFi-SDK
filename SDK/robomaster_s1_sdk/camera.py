@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import queue
+import threading
 import time
 import wave
+
+import av
 
 from .audio import (
     MIC_CHANNELS,
@@ -19,7 +22,12 @@ class Camera:
     def __init__(self, robot) -> None:  # noqa: ANN001
         self._robot = robot
         self._liveview = None
-        self._video_frames: queue.Queue[bytes] = queue.Queue(maxsize=120)
+        self._decoder_chunks: queue.Queue[bytes] = queue.Queue(maxsize=120)
+        self._raw_chunks: queue.Queue[bytes] = queue.Queue(maxsize=8)
+        self._decoded_frames: queue.Queue = queue.Queue(maxsize=1)
+        self._decoder_stop = threading.Event()
+        self._decoder_reset = threading.Event()
+        self._decoder_thread: threading.Thread | None = None
         self._audio_frames: queue.Queue[bytes] = queue.Queue(maxsize=32)
         self._audio_decoder = OpusDecoder()
         self._audio_streaming = False
@@ -35,7 +43,16 @@ class Camera:
         return (self._robot.robot_ip, 40922)
 
     def _push_video(self, frame: bytes) -> None:
-        self._put_newest(self._video_frames, frame)
+        self._put_newest(self._raw_chunks, frame)
+        try:
+            self._decoder_chunks.put_nowait(frame)
+        except queue.Full:
+            self._clear_queue(self._decoder_chunks)
+            self._decoder_reset.set()
+            try:
+                self._decoder_chunks.put_nowait(frame)
+            except queue.Full:
+                pass
 
     def _push_audio(self, frame: bytes) -> None:
         self._put_newest(self._audio_frames, frame)
@@ -62,20 +79,39 @@ class Camera:
 
     def start_video_stream(self, display: bool = True, resolution: str = "720p") -> bool:
         self.set_resolution(resolution)
-        if self._liveview is not None:
-            return self._liveview.start_video_stream(display=display)
+        self._clear_queue(self._decoder_chunks)
+        self._clear_queue(self._raw_chunks)
+        self._clear_queue(self._decoded_frames)
+        self._decoder_reset.clear()
+        if self._decoder_thread is None or not self._decoder_thread.is_alive():
+            self._decoder_stop.clear()
+            self._decoder_thread = threading.Thread(
+                target=self._decode_video,
+                name="robomaster-solo-camera-decoder",
+                daemon=True,
+            )
+            self._decoder_thread.start()
         return True
 
     def stop_video_stream(self) -> bool:
-        if self._liveview is not None:
-            return self._liveview.stop_video_stream()
+        self._decoder_stop.set()
+        thread = self._decoder_thread
+        self._decoder_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
         return True
 
-    def read_video_frame(self, timeout: float = 3, strategy: str = "pipeline") -> bytes | None:
-        return self._read_queue(self._video_frames, timeout, strategy)
+    def read_video_frame(self, timeout: float = 3, strategy: str = "pipeline"):
+        return self._read_queue(self._decoded_frames, timeout, strategy)
 
     def read_cv2_image(self, timeout: float = 3, strategy: str = "pipeline"):
-        raise NotImplementedError("Decoded cv2 image output is app-side; use read_video_frame() for H.264 bytes")
+        frame = self.read_video_frame(timeout=timeout, strategy=strategy)
+        if frame is None:
+            return None
+        return frame.to_ndarray(format="bgr24")
+
+    def read_h264_chunk(self, timeout: float = 3, strategy: str = "pipeline") -> bytes | None:
+        return self._read_queue(self._raw_chunks, timeout, strategy)
 
     def start_audio_stream(self) -> bool:
         while True:
@@ -194,3 +230,93 @@ class Camera:
         # Keep the official private hook import-compatible for robomaster_ros.
         # No captured S1 zoom command is available, so do not claim success.
         return False
+
+    def _decode_video(self) -> None:
+        decoder = _H264Decoder()
+        while not self._decoder_stop.is_set():
+            try:
+                chunk = self._decoder_chunks.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self._decoder_reset.is_set():
+                self._decoder_reset.clear()
+                decoder = _H264Decoder()
+            for frame in decoder.decode(chunk):
+                self._put_newest(self._decoded_frames, frame)
+
+    @staticmethod
+    def _clear_queue(target: queue.Queue) -> None:
+        while True:
+            try:
+                target.get_nowait()
+            except queue.Empty:
+                return
+
+
+class _H264Decoder:
+    def __init__(self) -> None:
+        self.codec = self._create_codec()
+        self.started = False
+        self.pending = bytearray()
+        self.consecutive_errors = 0
+
+    @staticmethod
+    def _create_codec():
+        codec = av.CodecContext.create("h264", "r")
+        codec.thread_type = "SLICE"
+        return codec
+
+    def decode(self, data: bytes) -> list:
+        if not self.started:
+            self.pending.extend(data)
+            if len(self.pending) > 2_000_000:
+                del self.pending[: len(self.pending) - 2_000_000]
+            start = self._find_parameter_set_start(self.pending)
+            if start is None:
+                return []
+            data = bytes(self.pending[start:])
+            self.pending.clear()
+            self.started = True
+
+        frames = []
+        try:
+            for packet in self.codec.parse(data):
+                frames.extend(self.codec.decode(packet))
+            self.consecutive_errors = 0
+        except Exception:
+            self.consecutive_errors += 1
+            if self.consecutive_errors >= 30:
+                self.codec = self._create_codec()
+                self.started = False
+                self.pending.clear()
+                self.consecutive_errors = 0
+        return frames
+
+    @staticmethod
+    def _iter_nals(data: bytes):
+        position = 0
+        while True:
+            candidates = []
+            for marker in (b"\x00\x00\x00\x01", b"\x00\x00\x01"):
+                index = data.find(marker, position)
+                if index != -1:
+                    candidates.append((index, len(marker)))
+            if not candidates:
+                return
+            index, marker_length = min(candidates)
+            nal_position = index + marker_length
+            if nal_position < len(data):
+                yield index, data[nal_position] & 0x1F
+            position = nal_position + 1
+
+    @classmethod
+    def _find_parameter_set_start(cls, data: bytes) -> int | None:
+        first_sps = None
+        has_pps = False
+        for index, nal_type in cls._iter_nals(data):
+            if nal_type == 7 and first_sps is None:
+                first_sps = index
+            elif nal_type == 8 and first_sps is not None:
+                has_pps = True
+                break
+        return first_sps if first_sps is not None and has_pps else None

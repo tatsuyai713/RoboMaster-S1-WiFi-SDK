@@ -12,6 +12,7 @@ authors = [
 ]
 dependencies = [
   "av>=11",
+  "numpy>=1.24",
   "qrcode[pil]>=7.4",
 ]
 

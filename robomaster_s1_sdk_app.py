@@ -38,6 +38,7 @@ from robomaster_wifi_qr_generator import (
     payload_to_qr_text,
     save_qr,
 )
+from robomaster import conn as sdk_conn_module
 from robomaster import robot as sdk_robot_module
 from robomaster_s1_sdk.protocol import (
     DEFAULT_CONTROL_HZ,
@@ -50,9 +51,9 @@ from robomaster_s1_sdk.protocol import (
 
 
 
-VIDEO_INPUT_BUFFER_CHUNKS = 512
-VIDEO_OUTPUT_BUFFER_FRAMES = 64
-VIDEO_GUI_BUFFER_FRAMES = 64
+VIDEO_INPUT_BUFFER_CHUNKS = 120
+VIDEO_OUTPUT_BUFFER_FRAMES = 1
+VIDEO_GUI_BUFFER_FRAMES = 1
 EVENT_COMMAND_BUFFER = 64
 MIC_SAMPLE_RATE = 48000
 VIDEO_RESOLUTION_ACTIONS = {
@@ -142,6 +143,7 @@ class AppEvent:
     audio_tx_level: int | None = None
     audio_rx_level: int | None = None
     image: object | None = None
+    discovered_ips: tuple[str, ...] = ()
 
 
 class H264Decoder:
@@ -256,7 +258,7 @@ class SdkS1Worker(threading.Thread):
         local_port: int,
         previous_session: bytes | None,
         debug_enabled: threading.Event,
-        save_h264_path: Path,
+        save_h264_path: Path | None,
     ) -> None:
         super().__init__(daemon=True)
         self.events = events
@@ -284,8 +286,13 @@ class SdkS1Worker(threading.Thread):
         self.video_output_queue = None
         self.video_stop_event = None
         self.video_process = None
+        self.camera_reader_stop = threading.Event()
+        self.camera_reader_thread: threading.Thread | None = None
         self.h264_file = None
         self.mic_active = False
+        self.fire_type = "ir"
+        self.gimbal_pitch_speed = 57.6
+        self.gimbal_yaw_speed = 72.0
         self.audio_rx_queue: queue.Queue[bytes | None] = queue.Queue(
             maxsize=32
         )
@@ -309,8 +316,8 @@ class SdkS1Worker(threading.Thread):
             self.finished.set()
 
     def _run(self) -> None:
-        self._start_video_process()
-        self.h264_file = self.save_h264_path.open("wb")
+        if self.save_h264_path is not None:
+            self.h264_file = self.save_h264_path.open("wb")
         try:
             self.robot = sdk_robot_module.Robot(
                 appid=normalize_appid(self.appid),
@@ -322,7 +329,7 @@ class SdkS1Worker(threading.Thread):
                 debug=False,
             )
             self._install_callbacks()
-            self.robot.initialize(enter_solo=False)
+            self.robot.initialize(conn_type="sta", proto_type="udp")
             if self.robot.info.ip:
                 self.events.put(
                     AppEvent(
@@ -353,6 +360,7 @@ class SdkS1Worker(threading.Thread):
                     next_stats = now + 1.0
                 time.sleep(0.002)
         finally:
+            self._stop_camera_reader()
             self._stop_mic_stream()
             self._stop_audio_rx_playback()
             if self.robot is not None:
@@ -364,7 +372,6 @@ class SdkS1Worker(threading.Thread):
             if self.h264_file is not None:
                 self.h264_file.close()
                 self.h264_file = None
-            self._stop_video_process()
             self.status("Disconnected")
 
     def _install_callbacks(self) -> None:
@@ -540,6 +547,56 @@ class SdkS1Worker(threading.Thread):
                 except queue.Full:
                     self.video_queue_drops += 1
 
+    def _start_camera_reader(self) -> None:
+        if self.robot is None:
+            return
+        self._stop_camera_reader()
+        self.camera_reader_stop.clear()
+        self.camera_reader_thread = threading.Thread(
+            target=self._camera_reader_loop,
+            name="robomaster-solo-camera-reader",
+            daemon=True,
+        )
+        self.camera_reader_thread.start()
+
+    def _stop_camera_reader(self) -> None:
+        self.camera_reader_stop.set()
+        thread = self.camera_reader_thread
+        self.camera_reader_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+    def _camera_reader_loop(self) -> None:
+        assert self.robot is not None
+        while not self.stop_event.is_set() and not self.camera_reader_stop.is_set():
+            try:
+                frame = self.robot.camera.read_video_frame(
+                    timeout=0.2,
+                    strategy="newest",
+                )
+                if frame is None:
+                    continue
+                image = frame.to_image()
+                source_size = (image.width, image.height)
+                image.thumbnail((760, 430))
+                buffer = io.BytesIO()
+                image.save(buffer, format="JPEG", quality=85)
+                item = (buffer.getvalue(), source_size)
+            except Exception as exc:
+                self.log(f"[camera] {exc}")
+                continue
+            try:
+                self.video_events.put_nowait(item)
+            except queue.Full:
+                try:
+                    self.video_events.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.video_events.put_nowait(item)
+                except queue.Full:
+                    self.video_queue_drops += 1
+
     def _consume_commands(self) -> None:
         assert self.robot is not None
         priority_stop = None
@@ -569,10 +626,17 @@ class SdkS1Worker(threading.Thread):
     def _execute_command(self, name: str) -> None:
         assert self.robot is not None
         if name == "enter_solo":
-            self.robot.enter_solo()
+            self.robot.set_robot_mode("free")
+            self.robot.camera.start_video_stream(
+                display=False,
+                resolution="720p",
+            )
+            self._start_camera_reader()
             self.events.put(AppEvent("solo_state", message="1"))
             return
         if name == "exit_solo":
+            self._stop_camera_reader()
+            self.robot.camera.stop_video_stream()
             self.robot.exit_solo()
             self.events.put(AppEvent("solo_state", message="0"))
             return
@@ -581,10 +645,22 @@ class SdkS1Worker(threading.Thread):
             return
         if name.startswith("led_color:"):
             _, r_text, g_text, b_text = name.split(":", 3)
-            self.robot.led.set_color(int(r_text), int(g_text), int(b_text))
+            r = int(r_text)
+            g = int(g_text)
+            b = int(b_text)
+            self.robot.led.set_led(
+                comp="all",
+                r=r,
+                g=g,
+                b=b,
+                effect="on",
+            )
+            self.status(f"LED color applied: {r},{g},{b}")
             return
         if name.startswith("gun_type:"):
-            self.robot.blaster.set_type(name.split(":", 1)[1])
+            gun_type = name.split(":", 1)[1]
+            self.fire_type = "water" if gun_type == "physical" else "ir"
+            self.status(f"GUN type applied: {gun_type}")
             return
         if name.startswith("voice_language:"):
             self.robot.settings.set_voice_language_id(int(name.split(":", 1)[1]))
@@ -616,22 +692,40 @@ class SdkS1Worker(threading.Thread):
             return
         if name.startswith("control_sensitivity:"):
             _, pitch_text, yaw_text = name.split(":", 2)
-            self.robot.gimbal.set_control_sensitivity(int(pitch_text), int(yaw_text))
+            pitch = int(pitch_text)
+            yaw = int(yaw_text)
+            self.gimbal_pitch_speed = 72.0 * pitch / 50.0
+            self.gimbal_yaw_speed = 72.0 * yaw / 50.0
             return
         if name.startswith("trigger_button"):
-            self.robot.blaster.fire()
+            self.robot.blaster.fire(fire_type=self.fire_type, times=1)
             return
         control_actions = {
-            "forward": self.robot.chassis.forward,
-            "back": self.robot.chassis.backward,
-            "left": self.robot.chassis.left,
-            "right": self.robot.chassis.right,
-            "stop": self.robot.chassis.stop,
-            "gimbal_left": self.robot.gimbal.left,
-            "gimbal_right": self.robot.gimbal.right,
-            "gimbal_up": self.robot.gimbal.up,
-            "gimbal_down": self.robot.gimbal.down,
-            "gimbal_stop": self.robot.gimbal.stop,
+            "forward": lambda: self.robot.chassis.drive_speed(x=1.0),
+            "back": lambda: self.robot.chassis.drive_speed(x=-1.0),
+            "left": lambda: self.robot.chassis.drive_speed(y=1.0),
+            "right": lambda: self.robot.chassis.drive_speed(y=-1.0),
+            "stop": lambda: self.robot.chassis.drive_speed(),
+            "gimbal_left": lambda: self.robot.gimbal.drive_speed(
+                pitch_speed=0.0,
+                yaw_speed=self.gimbal_yaw_speed,
+            ),
+            "gimbal_right": lambda: self.robot.gimbal.drive_speed(
+                pitch_speed=0.0,
+                yaw_speed=-self.gimbal_yaw_speed,
+            ),
+            "gimbal_up": lambda: self.robot.gimbal.drive_speed(
+                pitch_speed=self.gimbal_pitch_speed,
+                yaw_speed=0.0,
+            ),
+            "gimbal_down": lambda: self.robot.gimbal.drive_speed(
+                pitch_speed=-self.gimbal_pitch_speed,
+                yaw_speed=0.0,
+            ),
+            "gimbal_stop": lambda: self.robot.gimbal.drive_speed(
+                pitch_speed=0.0,
+                yaw_speed=0.0,
+            ),
         }
         action = control_actions.get(name)
         if action is not None:
@@ -748,18 +842,25 @@ class UnifiedApp(tk.Tk):
     def _build_top(self, parent: ttk.Frame) -> ttk.Frame:
         top = ttk.LabelFrame(parent, text="Connection", padding=8)
         ttk.Label(top, text="Robot IP").grid(row=0, column=0, padx=(0, 4))
-        ttk.Entry(top, textvariable=self.robot_ip_var, width=16).grid(row=0, column=1, padx=(0, 10))
-        ttk.Label(top, text="Local IP").grid(row=0, column=2, padx=(0, 4))
-        ttk.Entry(top, textvariable=self.local_ip_var, width=16).grid(row=0, column=3, padx=(0, 10))
-        ttk.Label(top, text="AppID").grid(row=0, column=4, padx=(0, 4))
-        ttk.Entry(top, textvariable=self.appid_var, width=10).grid(row=0, column=5, padx=(0, 10))
+        self.robot_ip_combo = ttk.Combobox(
+            top,
+            textvariable=self.robot_ip_var,
+            width=16,
+        )
+        self.robot_ip_combo.grid(row=0, column=1, padx=(0, 4))
+        self.search_button = ttk.Button(top, text="Search", command=self.search_robots)
+        self.search_button.grid(row=0, column=2, padx=(0, 10))
+        ttk.Label(top, text="Local IP").grid(row=0, column=3, padx=(0, 4))
+        ttk.Entry(top, textvariable=self.local_ip_var, width=16).grid(row=0, column=4, padx=(0, 10))
+        ttk.Label(top, text="AppID").grid(row=0, column=5, padx=(0, 4))
+        ttk.Entry(top, textvariable=self.appid_var, width=10).grid(row=0, column=6, padx=(0, 10))
         self.connect_button = ttk.Button(top, text="Connect", command=self.connect)
-        self.connect_button.grid(row=0, column=6, padx=(0, 4))
+        self.connect_button.grid(row=0, column=7, padx=(0, 4))
         self.disconnect_button = ttk.Button(top, text="Disconnect", command=self.disconnect, state="disabled")
-        self.disconnect_button.grid(row=0, column=7, padx=(0, 4))
+        self.disconnect_button.grid(row=0, column=8, padx=(0, 4))
         self.solo_button = ttk.Checkbutton(top, text="Solo", variable=self.solo_mode_var, command=self.toggle_solo, state="disabled")
-        self.solo_button.grid(row=0, column=8, padx=(0, 12))
-        ttk.Checkbutton(top, text="Debug log", variable=self.debug_var, command=self._toggle_debug).grid(row=0, column=9, padx=(0, 8))
+        self.solo_button.grid(row=0, column=9, padx=(0, 12))
+        ttk.Checkbutton(top, text="Debug log", variable=self.debug_var, command=self._toggle_debug).grid(row=0, column=10, padx=(0, 8))
         return top
 
     def _build_left(self, parent: ttk.Frame) -> ttk.Frame:
@@ -828,6 +929,7 @@ class UnifiedApp(tk.Tk):
                 text=label,
                 value=label,
                 variable=self.gun_type_var,
+                command=self.apply_gun_type,
             ).grid(row=0, column=col, sticky="w", padx=(0, 8))
         ttk.Button(settings, text="Apply", command=self.apply_gun_type, width=7).grid(row=0, column=2, sticky="e", padx=(6, 3), pady=3)
 
@@ -1041,6 +1143,25 @@ class UnifiedApp(tk.Tk):
             return
         self.status_var.set(f"QR saved: {filename}")
 
+    def search_robots(self) -> None:
+        if self.worker is not None:
+            self.status_var.set("Disconnect before searching")
+            return
+        self.search_button.configure(state="disabled")
+        self.status_var.set("Searching for RoboMaster S1")
+        threading.Thread(
+            target=self._search_robots_worker,
+            name="robomaster-s1-discovery",
+            daemon=True,
+        ).start()
+
+    def _search_robots_worker(self) -> None:
+        try:
+            ips = tuple(sdk_conn_module.scan_robot_ip_list(timeout=3.0))
+            self.events.put(AppEvent("search_complete", discovered_ips=ips))
+        except Exception as exc:
+            self.events.put(AppEvent("search_error", message=str(exc)))
+
     def connect(self) -> None:
         if self.worker is not None and self.worker.is_alive():
             return
@@ -1086,7 +1207,11 @@ class UnifiedApp(tk.Tk):
             local_port=self.args.local_port,
             previous_session=self.previous_session,
             debug_enabled=self.debug_enabled,
-            save_h264_path=Path(self.args.h264_output),
+            save_h264_path=(
+                Path(self.args.h264_output)
+                if self.args.h264_output.strip()
+                else None
+            ),
         )
         self.worker.start()
         self.connect_button.configure(state="disabled")
@@ -1450,6 +1575,19 @@ class UnifiedApp(tk.Tk):
             self.robot_vars["appid"].set(event.robot_appid)
             if event.robot_ip:
                 self.robot_ip_var.set(event.robot_ip)
+        elif event.kind == "search_complete":
+            self.search_button.configure(state="normal")
+            self.robot_ip_combo.configure(values=event.discovered_ips)
+            if event.discovered_ips:
+                self.robot_ip_var.set(event.discovered_ips[0])
+                self.status_var.set(
+                    f"Found {len(event.discovered_ips)} RoboMaster S1"
+                )
+            else:
+                self.status_var.set("No RoboMaster S1 found")
+        elif event.kind == "search_error":
+            self.search_button.configure(state="normal")
+            self.status_var.set(f"Search failed: {event.message}")
         elif event.kind == "gimbal" and event.gimbal is not None:
             raws = [event.gimbal.raw0, event.gimbal.raw1, event.gimbal.raw2, event.gimbal.raw3]
             for idx, raw in enumerate(raws):
@@ -1504,7 +1642,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--password", default="")
     parser.add_argument("--appid-bind-ip", default="0.0.0.0")
     parser.add_argument("--local-port", type=int, default=DEFAULT_LOCAL_CONTROL_PORT)
-    parser.add_argument("--h264-output", default="robomaster_s1_live.h264")
+    parser.add_argument(
+        "--h264-output",
+        default="",
+        help="optional raw H.264 capture path; disabled by default",
+    )
     return parser.parse_args()
 
 

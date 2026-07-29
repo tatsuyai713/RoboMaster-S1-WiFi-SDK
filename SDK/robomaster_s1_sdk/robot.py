@@ -183,6 +183,7 @@ class Robot:
 
     def close(self) -> None:
         try:
+            self.camera.stop_video_stream()
             self.audio.close()
             if self._solo:
                 self.exit_solo()
@@ -208,6 +209,14 @@ class Robot:
 
     def get_robot_mode(self) -> str:
         return "free" if self._solo else "idle"
+
+    def reset(self) -> bool:
+        self.chassis.stop()
+        self.gimbal.drive_speed(pitch_speed=0.0, yaw_speed=0.0)
+        return self.set_robot_mode("free")
+
+    def reset_robot_mode(self) -> bool:
+        return self.set_robot_mode("gimbal_lead")
 
     def get_battery(self) -> int | None:
         return self.battery.get_battery()
@@ -353,20 +362,22 @@ class Robot:
                     select.select([], [self.sock], [], 0.01)
 
     def send_duss(self, sender: int, receiver: int, attr: int, cmdset: int, cmdid: int, payload: bytes = b"") -> int:
-        seq = self._next_seq()
-        duss = protocol.build_duss(sender, receiver, attr, cmdset, cmdid, payload, seq)
-        with self._lock:
-            packet = self.envelope.wrap_direct(duss, attr)
-        self._send_packet(packet)
+        with self._tx_lock:
+            seq = self._next_seq()
+            duss = protocol.build_duss(sender, receiver, attr, cmdset, cmdid, payload, seq)
+            with self._lock:
+                packet = self.envelope.wrap_direct(duss, attr)
+            self._send_packet(packet)
         self.log(f"[duss] seq={seq} cmd=0x{cmdset:02x}/0x{cmdid:02x} payload={payload.hex()}")
         return seq
 
     def send_control_payload(self, payload: bytes) -> int:
-        seq = self._next_seq()
-        duss = protocol.build_control(payload, seq)
-        with self._lock:
-            packet = self.envelope.wrap_control(duss)
-        self._send_packet(packet)
+        with self._tx_lock:
+            seq = self._next_seq()
+            duss = protocol.build_control(payload, seq)
+            with self._lock:
+                packet = self.envelope.wrap_control(duss)
+            self._send_packet(packet)
         return seq
 
     def set_control_payload(self, payload: bytes, timeout: float | None = 5.0) -> None:
@@ -608,26 +619,48 @@ class Robot:
         interval = 1.0 / self.control_hz
         next_control = time.monotonic()
         while not self._stop.is_set():
-            if self.sock is not None:
-                readable, _, _ = select.select([self.sock], [], [], 0.001)
-                for ready in readable:
-                    data, _addr = ready.recvfrom(65535)
-                    self._handle_rx(data)
             now = time.monotonic()
             if self._connected and now >= next_control:
-                with self._mode_lock:
-                    if self._solo:
-                        self._send_control_frame()
-                    else:
-                        self.send_control_payload(NEUTRAL_PAYLOAD)
+                if self._mode_lock.acquire(blocking=False):
+                    try:
+                        if self._solo:
+                            self._send_control_frame()
+                        else:
+                            self.send_control_payload(NEUTRAL_PAYLOAD)
+                    finally:
+                        self._mode_lock.release()
                 next_control += interval
                 if next_control < now - interval:
                     next_control = now + interval
+
+            received = 0
+            if self.sock is not None:
+                wait = min(0.001, max(0.0, next_control - time.monotonic()))
+                readable, _, _ = select.select([self.sock], [], [], wait)
+                for ready in readable:
+                    while received < 64:
+                        if time.monotonic() >= next_control:
+                            break
+                        try:
+                            data, _addr = ready.recvfrom(65535)
+                        except BlockingIOError:
+                            break
+                        except OSError as exc:
+                            if self._is_would_block(exc):
+                                break
+                            raise
+                        self._handle_rx(data)
+                        received += 1
+            now = time.monotonic()
             if self._connected and now >= self._next_mode_keepalive:
-                with self._mode_lock:
-                    self._send_mode_keepalive()
-                self._next_mode_keepalive = now + 1.0
-            time.sleep(0.001)
+                if self._mode_lock.acquire(blocking=False):
+                    try:
+                        self._send_mode_keepalive()
+                    finally:
+                        self._mode_lock.release()
+                    self._next_mode_keepalive = now + 1.0
+            if received == 0:
+                time.sleep(0.0005)
 
     def _send_mode_keepalive(self) -> None:
         if self.sock is None:

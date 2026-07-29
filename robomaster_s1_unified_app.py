@@ -304,6 +304,51 @@ def iter_solo_setup(pair_hash1: str, pair_hash2: str):
 
 
 @dataclass(frozen=True)
+class DiscoveredRobot:
+    ip: str
+    state: str
+    mac: str
+    appid: str
+
+
+def discover_robots_direct(timeout: float = 3.0, bind_ip: str = "0.0.0.0") -> tuple[DiscoveredRobot, ...]:
+    """Listen directly for RoboMaster broadcasts without using an SDK."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.bind((bind_ip or "0.0.0.0", APP_PORT))
+    sock.setblocking(False)
+    deadline = time.monotonic() + max(0.1, timeout)
+    robots: dict[str, DiscoveredRobot] = {}
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            readable, _, _ = select.select([sock], [], [], min(0.20, remaining))
+            if not readable:
+                continue
+            while True:
+                try:
+                    data, addr = sock.recvfrom(65535)
+                except BlockingIOError:
+                    break
+                broadcast = parse_robot_broadcast(data)
+                if broadcast is None:
+                    continue
+                ip = broadcast.robot_ip or addr[0]
+                robots[ip] = DiscoveredRobot(
+                    ip=ip,
+                    state="pairing" if broadcast.is_pairing else "idle",
+                    mac=broadcast.robot_mac,
+                    appid=broadcast.appid_text,
+                )
+    finally:
+        sock.close()
+    return tuple(sorted(robots.values(), key=lambda robot: robot.ip))
+
+
+@dataclass(frozen=True)
 class AppEvent:
     kind: str
     message: str = ""
@@ -324,6 +369,7 @@ class AppEvent:
     audio_tx_level: int | None = None
     audio_rx_level: int | None = None
     image: object | None = None
+    discovered_robots: tuple[DiscoveredRobot, ...] = ()
 
 
 class H264Decoder:
@@ -1824,18 +1870,21 @@ class UnifiedApp(tk.Tk):
     def _build_top(self, parent: ttk.Frame) -> ttk.Frame:
         top = ttk.LabelFrame(parent, text="Connection", padding=8)
         ttk.Label(top, text="Robot IP").grid(row=0, column=0, padx=(0, 4))
-        ttk.Entry(top, textvariable=self.robot_ip_var, width=16).grid(row=0, column=1, padx=(0, 10))
-        ttk.Label(top, text="Local IP").grid(row=0, column=2, padx=(0, 4))
-        ttk.Entry(top, textvariable=self.local_ip_var, width=16).grid(row=0, column=3, padx=(0, 10))
-        ttk.Label(top, text="AppID").grid(row=0, column=4, padx=(0, 4))
-        ttk.Entry(top, textvariable=self.appid_var, width=10).grid(row=0, column=5, padx=(0, 10))
+        self.robot_ip_combo = ttk.Combobox(top, textvariable=self.robot_ip_var, width=16)
+        self.robot_ip_combo.grid(row=0, column=1, padx=(0, 4))
+        self.search_button = ttk.Button(top, text="Search", command=self.search_robots)
+        self.search_button.grid(row=0, column=2, padx=(0, 10))
+        ttk.Label(top, text="Local IP").grid(row=0, column=3, padx=(0, 4))
+        ttk.Entry(top, textvariable=self.local_ip_var, width=16).grid(row=0, column=4, padx=(0, 10))
+        ttk.Label(top, text="AppID").grid(row=0, column=5, padx=(0, 4))
+        ttk.Entry(top, textvariable=self.appid_var, width=10).grid(row=0, column=6, padx=(0, 10))
         self.connect_button = ttk.Button(top, text="Connect", command=self.connect)
-        self.connect_button.grid(row=0, column=6, padx=(0, 4))
+        self.connect_button.grid(row=0, column=7, padx=(0, 4))
         self.disconnect_button = ttk.Button(top, text="Disconnect", command=self.disconnect, state="disabled")
-        self.disconnect_button.grid(row=0, column=7, padx=(0, 4))
+        self.disconnect_button.grid(row=0, column=8, padx=(0, 4))
         self.solo_button = ttk.Checkbutton(top, text="Solo", variable=self.solo_mode_var, command=self.toggle_solo, state="disabled")
-        self.solo_button.grid(row=0, column=8, padx=(0, 12))
-        ttk.Checkbutton(top, text="Debug log", variable=self.debug_var, command=self._toggle_debug).grid(row=0, column=9, padx=(0, 8))
+        self.solo_button.grid(row=0, column=9, padx=(0, 12))
+        ttk.Checkbutton(top, text="Debug log", variable=self.debug_var, command=self._toggle_debug).grid(row=0, column=10, padx=(0, 8))
         return top
 
     def _build_left(self, parent: ttk.Frame) -> ttk.Frame:
@@ -2117,6 +2166,21 @@ class UnifiedApp(tk.Tk):
             return
         self.status_var.set(f"QR saved: {filename}")
 
+    def search_robots(self) -> None:
+        if self.worker is not None:
+            self.status_var.set("Disconnect before searching")
+            return
+        self.search_button.configure(state="disabled")
+        self.status_var.set("Searching for RoboMaster S1")
+        threading.Thread(target=self._search_robots_worker, daemon=True).start()
+
+    def _search_robots_worker(self) -> None:
+        try:
+            robots = discover_robots_direct(timeout=3.0, bind_ip=self.args.appid_bind_ip)
+            self.events.put(AppEvent("search_complete", discovered_robots=robots))
+        except Exception as exc:
+            self.events.put(AppEvent("search_error", message=str(exc)))
+
     def connect(self) -> None:
         if self.worker is not None and self.worker.is_alive():
             return
@@ -2165,6 +2229,7 @@ class UnifiedApp(tk.Tk):
             save_h264_path=Path(self.args.h264_output),
         )
         self.worker.start()
+        self.search_button.configure(state="disabled")
         self.connect_button.configure(state="disabled")
         self.disconnect_button.configure(state="normal")
         self.solo_mode_var.set(False)
@@ -2206,6 +2271,7 @@ class UnifiedApp(tk.Tk):
         if self.worker is worker:
             self.worker = None
         self.last_sent_action = ""
+        self.search_button.configure(state="normal")
         self.connect_button.configure(state="normal")
         self.disconnect_button.configure(state="disabled")
         self.solo_mode_var.set(False)
@@ -2496,7 +2562,24 @@ class UnifiedApp(tk.Tk):
         self.video_label.configure(image=self.video_photo, text="")
 
     def _handle_event(self, event: AppEvent) -> None:
-        if event.kind == "error":
+        if event.kind == "search_complete":
+            self.search_button.configure(state="normal")
+            robots = event.discovered_robots
+            self.robot_ip_combo.configure(values=tuple(robot.ip for robot in robots))
+            if not robots:
+                self.status_var.set("No RoboMaster S1 found")
+                return
+            robot = robots[0]
+            self.robot_ip_var.set(robot.ip)
+            self.robot_vars["ip"].set(robot.ip)
+            self.robot_vars["state"].set(robot.state)
+            self.robot_vars["mac"].set(robot.mac)
+            self.robot_vars["appid"].set(robot.appid)
+            self.status_var.set(f"Found {len(robots)} RoboMaster S1")
+        elif event.kind == "search_error":
+            self.search_button.configure(state="normal")
+            self.status_var.set(f"Search failed: {event.message}")
+        elif event.kind == "error":
             self.disconnect()
             messagebox.showerror("RoboMaster S1", event.message)
             self.status_var.set("Error")
