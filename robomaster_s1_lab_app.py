@@ -84,7 +84,6 @@ class LabApp(tk.Tk):
         self.args = args
         self.robot: lab_gui.Robot | None = None
         self.bridge: lab_gui.LabBridge | None = None
-        self.control_job: str | None = None
         self.telemetry_job: str | None = None
         self.video_job: str | None = None
         self.closing = False
@@ -93,7 +92,6 @@ class LabApp(tk.Tk):
         self.program_running = False
         self.lab_exiting = False
         self.bridge_starting = False
-        self.current_action = None
         self.current_action_group: str | None = None
         self.direct_telemetry_lock = threading.Lock()
         self.direct_telemetry_cache: dict[str, float] = {}
@@ -141,11 +139,6 @@ class LabApp(tk.Tk):
             "gimbal_pitch": tk.StringVar(value="-"),
             "gimbal_yaw": tk.StringVar(value="-"),
             "rx_command_seq": tk.StringVar(value="-"),
-            "rx_x": tk.StringVar(value="-"),
-            "rx_gimbal_yaw": tk.StringVar(value="-"),
-            "rx_packets": tk.StringVar(value="-"),
-            "main_loops": tk.StringVar(value="-"),
-            "main_stage": tk.StringVar(value="-"),
         }
 
         self._build_ui()
@@ -571,7 +564,7 @@ class LabApp(tk.Tk):
     def stop_bridge(self) -> None:
         if self.bridge_starting:
             return
-        self._stop_motion_repeat()
+        self._clear_active_motion()
         if self.robot is not None:
             try:
                 self.robot.stop_lab_bridge()
@@ -583,32 +576,24 @@ class LabApp(tk.Tk):
     def begin_command(self, group: str, action) -> None:  # noqa: ANN001
         if self.robot is None or self.bridge is None:
             return
-        self._stop_motion_repeat()
+        self._clear_active_motion()
         self.current_action_group = group
-        self.current_action = action
         try:
             action()
         except Exception as exc:
             self.log(f"[motion] {exc}")
-            self._stop_motion_repeat()
+            self._clear_active_motion()
 
     def _end_current_command(self, _event=None) -> None:  # noqa: ANN001
         group = self.current_action_group
-        self._stop_motion_repeat()
+        self._clear_active_motion()
         if group == "chassis":
             self.drive_chassis()
         elif group == "gimbal":
             self.drive_gimbal()
 
-    def _stop_motion_repeat(self) -> None:
-        self.current_action = None
+    def _clear_active_motion(self) -> None:
         self.current_action_group = None
-        if self.control_job is not None:
-            try:
-                self.after_cancel(self.control_job)
-            except tk.TclError:
-                pass
-            self.control_job = None
 
     def drive_chassis(self, x: float = 0.0, y: float = 0.0, z: float = 0.0) -> None:
         if self.robot is None or self.bridge is None:
@@ -635,11 +620,7 @@ class LabApp(tk.Tk):
 
     def send_stop(self) -> None:
         if self.current_action_group == "chassis":
-            self.current_action = None
             self.current_action_group = None
-            if self.control_job is not None:
-                self.after_cancel(self.control_job)
-                self.control_job = None
         if self.robot is not None and self.bridge is not None:
             try:
                 self.robot.chassis.drive_speed(x=0.0, y=0.0, z=0.0)
@@ -648,11 +629,7 @@ class LabApp(tk.Tk):
 
     def send_gimbal_stop(self) -> None:
         if self.current_action_group == "gimbal":
-            self.current_action = None
             self.current_action_group = None
-            if self.control_job is not None:
-                self.after_cancel(self.control_job)
-                self.control_job = None
         if self.robot is not None and self.bridge is not None:
             try:
                 self.robot.gimbal.drive_speed(
@@ -780,7 +757,7 @@ class LabApp(tk.Tk):
         if self.closing:
             return
         self.closing = True
-        for job in (self.telemetry_job, self.video_job, self.control_job):
+        for job in (self.telemetry_job, self.video_job):
             if job is not None:
                 try:
                     self.after_cancel(job)
@@ -788,7 +765,6 @@ class LabApp(tk.Tk):
                     pass
         self.telemetry_job = None
         self.video_job = None
-        self.control_job = None
         self.disconnect()
         self.video_stop.set()
         try:

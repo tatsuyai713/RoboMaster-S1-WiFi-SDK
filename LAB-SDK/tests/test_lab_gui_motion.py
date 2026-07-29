@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
 from robomaster_s1_lab_app import LabApp
 
@@ -26,6 +27,7 @@ class _Robot:
         self.exit_lab_count = 0
         self.start_lab_program_count = 0
         self.stop_lab_bridge_count = 0
+        self.config = SimpleNamespace(control_period_sec=0.02)
 
     def exit_lab(self) -> None:
         self.exit_lab_count += 1
@@ -42,8 +44,6 @@ class LabGuiMotionTests(unittest.TestCase):
         app = object.__new__(LabApp)
         app.robot = _Robot()
         app.bridge = object()
-        app.control_job = None
-        app.current_action = None
         app.current_action_group = None
         app.log = lambda _message: None
         app.scheduled = []
@@ -86,7 +86,6 @@ class LabGuiMotionTests(unittest.TestCase):
         )
         self.assertEqual(app.robot.chassis.stop_count, 0)
         self.assertEqual(app.robot.gimbal.stop_count, 0)
-        self.assertIsNone(app.current_action)
         self.assertIsNone(app.current_action_group)
 
     def test_gimbal_release_sets_only_gimbal_velocity_to_zero(self) -> None:

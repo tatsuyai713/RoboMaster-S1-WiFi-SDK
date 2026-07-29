@@ -82,47 +82,43 @@ class _ComponentRobot:
 
 
 class MotionStateTests(unittest.TestCase):
-    def test_bridge_motion_is_latest_only_and_events_are_never_discarded(self) -> None:
+    def test_bridge_commands_are_queued_once_and_never_discarded(self) -> None:
         bridge = LabBridge("127.0.0.1")
-        bridge._tx_priority_queue = queue.Queue()
-        bridge._tx_event_queue = queue.Queue()
-        bridge._tx_state_queue = queue.Queue(maxsize=1)
+        bridge._tx_command_queue = queue.Queue()
 
         for value in range(100):
             self.assertTrue(bridge.send(x=value))
-        self.assertEqual(bridge._tx_state_queue.qsize(), 1)
-        _sequence, payload, _generation = bridge._tx_state_queue.get_nowait()
-        latest = json.loads(payload)
-        self.assertEqual(latest["x"], 99)
+        self.assertEqual(bridge._tx_command_queue.qsize(), 100)
+        values = [
+            json.loads(bridge._tx_command_queue.get_nowait()[1])["x"]
+            for _ in range(100)
+        ]
+        self.assertEqual(values, list(range(100)))
 
         self.assertTrue(bridge.call("led", "set_flash", freq=1))
         self.assertTrue(bridge.call("led", "set_flash", freq=2))
         self.assertTrue(bridge.call("led", "set_flash", freq=3))
-        self.assertEqual(bridge._tx_event_queue.qsize(), 3)
+        self.assertEqual(bridge._tx_command_queue.qsize(), 3)
 
         self.assertTrue(bridge.stop_gimbal())
-        self.assertEqual(bridge._tx_priority_queue.qsize(), 1)
+        self.assertEqual(bridge._tx_command_queue.qsize(), 4)
 
     def test_led_and_blaster_events_are_all_queued(self) -> None:
         bridge = LabBridge("127.0.0.1")
-        bridge._tx_priority_queue = queue.Queue()
-        bridge._tx_event_queue = queue.Queue()
-        bridge._tx_state_queue = queue.Queue(maxsize=1)
+        bridge._tx_command_queue = queue.Queue()
 
         for index in range(100):
             self.assertTrue(bridge.call("led", "set_flash", freq=index))
             self.assertTrue(bridge.send(fire=True, gun_type="led"))
 
-        self.assertEqual(bridge._tx_event_queue.qsize(), 200)
+        self.assertEqual(bridge._tx_command_queue.qsize(), 200)
 
     def test_independent_stop_commands_are_not_coalesced(self) -> None:
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         receiver.bind(("127.0.0.1", 0))
         receiver.settimeout(1.0)
         port = receiver.getsockname()[1]
-        priority_queue = queue.Queue()
-        event_queue = queue.Queue()
-        state_queue = queue.Queue()
+        command_queue = queue.Queue()
         status_queue = queue.Queue()
         stop_event = threading.Event()
 
@@ -135,16 +131,14 @@ class MotionStateTests(unittest.TestCase):
                 }
             ).encode()
 
-        priority_queue.put(payload(1, "chassis"))
-        priority_queue.put(payload(2, "gimbal"))
+        command_queue.put(payload(1, "chassis"))
+        command_queue.put(payload(2, "gimbal"))
         worker = threading.Thread(
             target=_tx_process_main,
             args=(
                 "127.0.0.1",
                 port,
-                priority_queue,
-                event_queue,
-                state_queue,
+                command_queue,
                 status_queue,
                 stop_event,
                 False,
@@ -161,17 +155,15 @@ class MotionStateTests(unittest.TestCase):
             [(1, "chassis"), (2, "gimbal")],
         )
 
-    def test_arm_and_stop_share_the_ordered_priority_queue(self) -> None:
+    def test_arm_and_stop_share_the_ordered_command_queue(self) -> None:
         bridge = LabBridge("127.0.0.1")
-        bridge._tx_priority_queue = queue.Queue()
-        bridge._tx_event_queue = queue.Queue()
-        bridge._tx_state_queue = queue.Queue(maxsize=1)
+        bridge._tx_command_queue = queue.Queue()
 
         self.assertTrue(bridge.arm())
         self.assertTrue(bridge.stop_robot())
 
-        first = bridge._tx_priority_queue.get_nowait()
-        second = bridge._tx_priority_queue.get_nowait()
+        first = bridge._tx_command_queue.get_nowait()
+        second = bridge._tx_command_queue.get_nowait()
         first_payload = json.loads(first[1])
         second_payload = json.loads(second[1])
         self.assertEqual(first_payload["method"], "arm")
@@ -180,33 +172,29 @@ class MotionStateTests(unittest.TestCase):
             first_payload["command_seq"],
             second_payload["command_seq"],
         )
-        self.assertTrue(bridge._tx_event_queue.empty())
+        self.assertTrue(bridge._tx_command_queue.empty())
 
     def test_stop_preserves_one_shot_events_and_command_order(self) -> None:
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         receiver.bind(("127.0.0.1", 0))
         receiver.settimeout(1.0)
         port = receiver.getsockname()[1]
-        priority_queue = queue.Queue()
-        event_queue = queue.Queue()
-        state_queue = queue.Queue()
+        command_queue = queue.Queue()
         status_queue = queue.Queue()
         stop_event = threading.Event()
 
         def payload(sequence, **values):
             return json.dumps({"command_seq": sequence, **values}).encode()
 
-        event_queue.put(payload(1, module="system", method="arm"))
-        event_queue.put(payload(3, module="chassis", method="set_wheel_speed"))
-        priority_queue.put(payload(2, module="gimbal", method="stop"))
+        command_queue.put(payload(1, module="system", method="arm"))
+        command_queue.put(payload(2, module="gimbal", method="stop"))
+        command_queue.put(payload(3, module="chassis", method="set_wheel_speed"))
         worker = threading.Thread(
             target=_tx_process_main,
             args=(
                 "127.0.0.1",
                 port,
-                priority_queue,
-                event_queue,
-                state_queue,
+                command_queue,
                 status_queue,
                 stop_event,
                 False,
@@ -240,9 +228,8 @@ class MotionStateTests(unittest.TestCase):
             robot.bridge.commands,
         )
 
-    def test_command_loop_publishes_held_state_once_to_tx_worker(self) -> None:
+    def test_update_command_sends_only_supplied_chassis_component_once(self) -> None:
         robot = object.__new__(Robot)
-        robot.config = SimpleNamespace(control_period_sec=0.001)
         robot._command = {
             "x": 0.4,
             "y": 0.0,
@@ -251,23 +238,13 @@ class MotionStateTests(unittest.TestCase):
             "gimbal_yaw": 0.0,
         }
         robot._command_lock = threading.RLock()
-        robot._command_stop = threading.Event()
-        robot._command_wake = threading.Event()
-        robot._command_wake.set()
-        robot._telemetry_requests = {}
         robot.bridge = _Bridge()
-        robot.bridge.stop_after = 5
-        robot.bridge.stop_event = robot._command_stop
-        robot.debug = False
 
-        robot._command_loop()
+        self.assertTrue(robot.update_command(x=0.4, y=0.0, z=0.0))
 
-        motion_commands = [
-            command for command in robot.bridge.commands if "x" in command
-        ]
-        self.assertEqual(len(motion_commands), 1)
-        self.assertTrue(
-            all(command["x"] == 0.4 for command in motion_commands)
+        self.assertEqual(
+            robot.bridge.commands,
+            [{"x": 0.4, "y": 0.0, "z": 0.0}],
         )
 
     def test_telemetry_getters_follow_official_subscriptions(self) -> None:
@@ -288,9 +265,8 @@ class MotionStateTests(unittest.TestCase):
         self.assertTrue(chassis.unsub_velocity())
         self.assertNotIn("chassis:velocity", robot.telemetry_requests)
 
-    def test_zero_motion_stream_publishes_latest_state_once(self) -> None:
+    def test_chassis_update_does_not_resend_old_gimbal_state(self) -> None:
         robot = object.__new__(Robot)
-        robot.config = SimpleNamespace(control_period_sec=0.001)
         robot._command = {
             "x": 0.0,
             "y": 0.0,
@@ -299,28 +275,18 @@ class MotionStateTests(unittest.TestCase):
             "gimbal_yaw": 0.0,
         }
         robot._command_lock = threading.RLock()
-        robot._command_stop = threading.Event()
-        robot._command_wake = threading.Event()
-        robot._command_wake.set()
-        robot._telemetry_requests = {}
         robot.bridge = _Bridge()
-        robot.debug = False
-        worker = threading.Thread(target=robot._command_loop)
-        worker.start()
-        try:
-            time.sleep(0.05)
-            motion_commands = [
-                command for command in robot.bridge.commands if "x" in command
-            ]
-            self.assertEqual(len(motion_commands), 1)
-            self.assertTrue(
-                all(command["x"] == 0.0 for command in motion_commands)
-            )
-        finally:
-            robot._command_stop.set()
-            robot._command_wake.set()
-            worker.join(timeout=1.0)
-        self.assertFalse(worker.is_alive())
+
+        self.assertTrue(robot.update_command(gimbal_yaw=0.5, gimbal_pitch=0.0))
+        self.assertTrue(robot.update_command(x=0.3, y=0.0, z=0.0))
+
+        self.assertEqual(
+            robot.bridge.commands,
+            [
+                {"gimbal_yaw": 0.5, "gimbal_pitch": 0.0},
+                {"x": 0.3, "y": 0.0, "z": 0.0},
+            ],
+        )
 
     def test_partial_telemetry_packets_keep_complete_callback_values(self) -> None:
         robot = object.__new__(Robot)

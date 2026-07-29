@@ -35,11 +35,6 @@ def _put_latest(q, item) -> bool:  # noqa: ANN001
     return False
 
 
-def _is_event_command(command: dict[str, object]) -> bool:
-    event_keys = {"fire", "led", "module", "method", "mode", "stop"}
-    return any(bool(command.get(key)) for key in event_keys)
-
-
 def _payload_item(item):  # noqa: ANN001
     if item is None:
         return -1, None, -1
@@ -60,25 +55,16 @@ def _payload_item(item):  # noqa: ANN001
         return -1, payload, -1
 
 
-def _payload_sequence(item) -> int:  # noqa: ANN001
-    sequence, _payload, _generation = _payload_item(item)
-    return sequence
-
-
 def _tx_process_main(
     robot_ip: str,
     control_port: int,
-    priority_queue,
-    event_queue,
-    state_queue,
+    command_queue,
     status_queue,
     stop_event,
     debug: bool,
     wake_event=None,
-    generation_value=None,
-    state_period_sec: float = 0.02,
 ) -> None:  # noqa: ANN001
-    """Send priority, bounded event, then latest state payloads.
+    """Send each accepted Lab API command once in sequence order.
 
     Queue entries contain ``(command_seq, payload, generation)`` so this
     process never decodes JSON merely to compare ordering.
@@ -89,92 +75,25 @@ def _tx_process_main(
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
         _put_latest(status_queue, ("tx-start", None))
-        observed_generation = 0
-        latest_state_item = None
-        next_state_send = time.monotonic()
         while not stop_event.is_set():
             if wake_event is not None:
                 wake_event.clear()
-            priority_items = []
-            event_items = []
-            state_changed = False
-
-            while True:
+            items_to_send = []
+            for _ in range(MAX_ORDERED_COMMANDS):
                 try:
-                    priority_item = priority_queue.get_nowait()
+                    item = command_queue.get_nowait()
                 except queue.Empty:
                     break
-                if priority_item is None:
+                if item is None:
                     stop_event.set()
                     break
-                priority_items.append(priority_item)
-                observed_generation = max(
-                    observed_generation,
-                    _payload_item(priority_item)[2],
-                )
-
-            event_limit = MAX_ORDERED_COMMANDS if priority_items else 8
-            for _ in range(event_limit):
-                try:
-                    event_item = event_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if event_item is None:
-                    stop_event.set()
-                    break
-                observed_generation = max(
-                    observed_generation,
-                    _payload_item(event_item)[2],
-                )
-                event_items.append(event_item)
-
-            while True:
-                try:
-                    new_state_item = state_queue.get_nowait()
-                except queue.Empty:
-                    break
-                latest_state_item = new_state_item
-                state_changed = True
-                observed_generation = max(
-                    observed_generation,
-                    _payload_item(latest_state_item)[2],
-                )
-            priority_sequence = max(
-                (_payload_sequence(item) for item in priority_items),
-                default=-1,
-            )
-            if _payload_sequence(latest_state_item) <= priority_sequence:
-                latest_state_item = None
-                state_changed = False
-
-            # Priority and one-shot events still obey command_seq ordering.
-            # A stop may supersede stale motion state, but must never delete
-            # an earlier arm, LED, blaster, or configuration command.
-            items_to_send = sorted(
-                priority_items + event_items,
-                key=_payload_sequence,
-            )
-            now = time.monotonic()
-            state_due = (
-                latest_state_item is not None
-                and now >= next_state_send
-            )
-            if latest_state_item is not None and (
-                state_changed or state_due
-            ):
-                items_to_send.append(latest_state_item)
+                items_to_send.append(item)
 
             if not items_to_send:
-                wait_time = 0.1
-                if latest_state_item is not None:
-                    wait_time = min(
-                        wait_time,
-                        max(0.0, next_state_send - now),
-                    )
                 if wake_event is None:
-                    stop_event.wait(wait_time)
+                    stop_event.wait(0.1)
                 else:
-                    wake_event.wait(wait_time)
+                    wake_event.wait(0.1)
                 continue
 
             try:
@@ -185,17 +104,6 @@ def _tx_process_main(
                     sock.sendto(payload, (robot_ip, control_port))
                     if debug:
                         print(f"[lab-tx] {payload.decode('utf-8', 'replace')}")
-                if latest_state_item in items_to_send:
-                    next_state_send += max(
-                        0.001,
-                        float(state_period_sec),
-                    )
-                    now = time.monotonic()
-                    if next_state_send <= now:
-                        period = max(0.001, float(state_period_sec))
-                        next_state_send += (
-                            int((now - next_state_send) / period) + 1
-                        ) * period
             except OSError as exc:
                 _put_latest(status_queue, ("tx-error", str(exc)))
                 if debug:
@@ -257,12 +165,9 @@ class LabBridge:
         self._mp_context = mp.get_context("spawn")
         self._stop = self._mp_context.Event()
         self._tx_wake = self._mp_context.Event()
-        self._tx_generation = self._mp_context.Value("Q", 0)
         self._thread: threading.Thread | None = None
         self._tx_lock = threading.RLock()
-        self._tx_priority_queue = None
-        self._tx_event_queue = None
-        self._tx_state_queue = None
+        self._tx_command_queue = None
         self._rx_queue = None
         self._status_queue = None
         self._tx_process: mp.Process | None = None
@@ -280,12 +185,7 @@ class LabBridge:
         self._stop.clear()
         self._telemetry_ready.clear()
         self._tx_wake.clear()
-        self._tx_generation.value = 0
-        # Ordered commands must never be coalesced or evicted. Motion state
-        # uses the separate one-slot queue below.
-        self._tx_priority_queue = self._mp_context.Queue()
-        self._tx_event_queue = self._mp_context.Queue()
-        self._tx_state_queue = self._mp_context.Queue(maxsize=1)
+        self._tx_command_queue = self._mp_context.Queue()
         self._rx_queue = self._mp_context.Queue(maxsize=8)
         self._status_queue = self._mp_context.Queue(maxsize=16)
         self._tx_process = self._mp_context.Process(
@@ -293,14 +193,11 @@ class LabBridge:
             args=(
                 self.robot_ip,
                 self.control_port,
-                self._tx_priority_queue,
-                self._tx_event_queue,
-                self._tx_state_queue,
+                self._tx_command_queue,
                 self._status_queue,
                 self._stop,
                 self.debug,
                 self._tx_wake,
-                self._tx_generation,
             ),
             name="robomaster-lab-udp-tx",
             daemon=True,
@@ -334,9 +231,9 @@ class LabBridge:
                 pass
         self._stop.set()
         self._tx_wake.set()
-        if self._tx_priority_queue is not None:
+        if self._tx_command_queue is not None:
             try:
-                _put_latest(self._tx_priority_queue, None)
+                _put_latest(self._tx_command_queue, None)
             except Exception:
                 pass
         if self._thread is not None:
@@ -352,9 +249,7 @@ class LabBridge:
         self._tx_process = None
         self._rx_process = None
         for worker_queue in (
-            self._tx_priority_queue,
-            self._tx_event_queue,
-            self._tx_state_queue,
+            self._tx_command_queue,
             self._rx_queue,
             self._status_queue,
         ):
@@ -365,9 +260,7 @@ class LabBridge:
                 worker_queue.join_thread()
             except Exception:
                 pass
-        self._tx_priority_queue = None
-        self._tx_event_queue = None
-        self._tx_state_queue = None
+        self._tx_command_queue = None
         self._rx_queue = None
         self._status_queue = None
         self._telemetry_ready.clear()
@@ -388,60 +281,24 @@ class LabBridge:
 
     def send(self, **command: object) -> bool:
         command.pop("_drop_if_busy", None)
-        force_event = bool(command.pop("_event", False) or command.pop("_single_shot", False))
+        command.pop("_event", None)
+        command.pop("_single_shot", None)
         with self._tx_lock:
             self._command_seq = (self._command_seq + 1) & 0x7FFFFFFF
             command.setdefault("command_seq", self._command_seq)
             command.setdefault("session_id", self.session_id)
             command_sequence = int(command["command_seq"])
-            is_event = force_event or _is_event_command(command)
             payload = json.dumps(command, separators=(",", ":")).encode("utf-8")
-            if (
-                self._tx_priority_queue is None
-                or self._tx_event_queue is None
-                or self._tx_state_queue is None
-            ):
+            if self._tx_command_queue is None:
                 return False
             if self._tx_process is not None and not self._tx_process.is_alive():
                 self._drain_status()
                 return False
-            module = str(command.get("module", "")).lower()
-            method = str(command.get("method", "")).lower()
-            params = command.get("params", {})
-            wheel_stop = False
-            if (
-                module == "chassis"
-                and method == "set_wheel_speed"
-                and isinstance(params, dict)
-            ):
-                try:
-                    wheel_stop = all(
-                        int(params.get(name, 0)) == 0
-                        for name in ("w1", "w2", "w3", "w4")
-                    )
-                except (TypeError, ValueError):
-                    wheel_stop = False
-            is_priority = bool(command.get("stop")) or (
-                method == "stop" and module in {"chassis", "gimbal"}
-            ) or wheel_stop or (
-                module == "system" and method in {"arm", "disarm"}
-            )
-            generation = int(self._tx_generation.value) + 1
-            item = (command_sequence, payload, generation)
-            if is_priority:
-                try:
-                    self._tx_priority_queue.put_nowait(item)
-                except queue.Full:
-                    return False
-            elif is_event:
-                try:
-                    self._tx_event_queue.put_nowait(item)
-                except queue.Full:
-                    return False
-            else:
-                if not _put_latest(self._tx_state_queue, item):
-                    return False
-            self._tx_generation.value = generation
+            item = (command_sequence, payload)
+            try:
+                self._tx_command_queue.put_nowait(item)
+            except queue.Full:
+                return False
         self._tx_wake.set()
         return True
 

@@ -18,7 +18,7 @@ def free_udp_port() -> int:
 
 
 class HostProcessBridgeTests(unittest.TestCase):
-    def test_tx_and_rx_use_separate_processes_and_tx_holds_50_hz(self) -> None:
+    def test_tx_and_rx_use_separate_processes_and_command_is_sent_once(self) -> None:
         control_receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         control_receiver.bind(("127.0.0.1", 0))
         control_receiver.settimeout(0.1)
@@ -45,7 +45,7 @@ class HostProcessBridgeTests(unittest.TestCase):
             self.assertTrue(rx_process.is_alive())
 
             self.assertTrue(bridge.drive_speed(0.0, 0.0, 0.0))
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 0.5
             state_packets = 0
             while time.monotonic() < deadline:
                 try:
@@ -55,8 +55,7 @@ class HostProcessBridgeTests(unittest.TestCase):
                 values = json.loads(payload.decode("utf-8"))
                 if all(name in values for name in ("x", "y", "z")):
                     state_packets += 1
-            self.assertGreaterEqual(state_packets, 240)
-            self.assertLessEqual(state_packets, 260)
+            self.assertEqual(state_packets, 1)
         finally:
             bridge.close()
             control_receiver.close()

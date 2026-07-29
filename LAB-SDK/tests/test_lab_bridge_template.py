@@ -48,42 +48,91 @@ class LabBridgeTemplateTests(unittest.TestCase):
 
     def test_telemetry_echoes_the_active_host_session(self) -> None:
         self.assertIn(
+            'state["target"] = (source[0], TELEMETRY_PORT)',
+            self.source,
+        )
+        self.assertIn(
             'state["session_id"] = incoming.get("session_id", 0)',
             self.source,
         )
         self.assertIn(
-            '+ \',"session_id":\' + str(session_id)',
+            '\',"session_id":\', str(session_id)',
             self.source,
         )
 
-    def test_scheduler_uses_deadlines_without_sleeping(self) -> None:
+    def test_telemetry_has_no_robot_side_diagnostics(self) -> None:
+        self.assertNotIn('"profile_', self.source)
+        for key in (
+            "read_x_ms",
+            "read_y_ms",
+            "read_yaw_ms",
+            "read_gimbal_yaw_ms",
+            "read_gimbal_pitch_ms",
+            "sample_total_ms",
+            "telemetry_loop_ms",
+            "telemetry_timeout_ms",
+            "telemetry_build_ms",
+            "telemetry_send_ms",
+            "telemetry_packet_bytes",
+            "main_loops",
+            "main_stage",
+            "rx_packets",
+        ):
+            self.assertNotIn(key, self.source)
+
+    def test_scheduler_uses_deadlines_with_native_select_wait(self) -> None:
         self.assertIn(
             "next_send_time += TELEMETRY_PERIOD_SEC",
             self.source,
         )
-        self.assertNotIn("time_module.sleep(wait_time)", self.source)
+        self.assertIn(
+            "select_module.select([], [], [], wait_time)",
+            self.source,
+        )
+        telemetry_sender = self.source.split("def send_telemetry", 1)[1].split(
+            "def start", 1
+        )[0]
+        self.assertNotIn("time_module.sleep(", telemetry_sender)
 
-    def test_robot_bridge_uses_one_process_with_io_threads(self) -> None:
+    def test_robot_bridge_uses_one_process_with_io_and_sampler_threads(self) -> None:
         self.assertNotIn("start_io_processes", self.source)
         self.assertNotIn("receiver_child_code", self.source)
         self.assertNotIn('Popen(["/data/python_files/bin/python"', self.source)
         self.assertIn('root_me("threading")', self.source)
-        self.assertEqual(self.source.count("start_new_thread("), 2)
+        self.assertEqual(self.source.count("start_new_thread("), 7)
         self.assertIn("rx.setblocking(True)", self.source)
         self.assertIn(
-            "telemetry_values = read_telemetry_values(time_module, state)",
+            "telemetry_values = read_telemetry_values(state)",
             self.source,
         )
         self.assertIn("tx.sendto(", self.source)
+        telemetry_sender = self.source.split("def send_telemetry", 1)[1].split(
+            "def start", 1
+        )[0]
+        self.assertNotIn("get_position_based_power_on", telemetry_sender)
+        self.assertNotIn("get_attitude", telemetry_sender)
+        self.assertNotIn("get_axis_angle", telemetry_sender)
 
-    def test_robot_receive_drain_is_bounded_and_motion_is_latest_only(self) -> None:
+    def test_motion_commands_follow_persistent_lab_api_semantics(self) -> None:
+        self.assertNotIn("COMMAND_HOLD_SEC", self.source)
+        self.assertNotIn("def service_motion_timeout", self.source)
+        self.assertNotIn("COMMAND_DECAY_SEC", self.source)
+        self.assertNotIn("COMMAND_DECAY_PER_TICK", self.source)
+        self.assertNotIn("def decay_value", self.source)
+        self.assertNotIn("def decay_scale", self.source)
+        self.assertIn("chassis_ctrl.move_with_speed", self.source)
+        self.assertIn("gimbal_ctrl.rotate_with_speed", self.source)
+
+    def test_robot_receive_queue_is_bounded_per_drain_and_strictly_ordered(self) -> None:
         self.assertIn("while drain_count < 64:", self.source)
-        self.assertIn('state["incoming_events"].append(event_command)', self.source)
-        self.assertIn('state["incoming_events"].pop(0)', self.source)
+        self.assertIn('state["incoming_commands"].append(incoming)', self.source)
         self.assertIn(
-            'state["incoming_motion"] = (chassis_command, gimbal_command)',
+            'command = state["incoming_commands"][command_head]',
             self.source,
         )
+        self.assertNotIn('state["incoming_commands"].pop(0)', self.source)
+        self.assertNotIn('state["incoming_motion"]', self.source)
+        self.assertNotIn('state["incoming_events"]', self.source)
 
     def test_telemetry_getters_have_no_artificial_delay(self) -> None:
         function = self.source.split("def read_telemetry_values", 1)[1].split(

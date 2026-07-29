@@ -191,7 +191,7 @@ Exit後もneutral controlは約`7-8 Hz`で継続しています。
 
 ## 実機用DSP
 
-既定のUDP `40923`/`40924`、制御50 Hz・telemetry最大50 Hzで生成済みの実機用ファイルは
+既定のUDP `40923`/`40924`、command即時送信・telemetry最大50 Hzで生成済みの実機用ファイルは
 `lab/robomaster_s1_lab_control_bridge.dsp`です。`.py`を直接実行するのではなく、
 Python code、GUID、signを含む`code_type=python`のDSPとして機体へuploadします。
 既定出力を生成した場合は、wheel同梱用の
@@ -290,7 +290,7 @@ LEDも変化せず`start()`へ到達しないように見えるため、変更�
 - Host: GUI/main process、UDP TX process、UDP RX process、telemetry dispatch thread
 - 機体: 一つのTwister-Py process内のRX thread、command thread、telemetry main loop
 - 機体のcontroller呼び出しは同一Python runtimeとGILを共有する
-- command threadは一度に一つのcommandを適用し、motionはcomponentごとの最新値だけを保持
+- command threadは受信順序を保つ単一FIFOから、一度に一つのcommandだけを適用
 - telemetryの全選択fieldを同一周期で取得し、一つのUDP JSON packetとして送信
 
 ### 起動・通信上の制約
@@ -300,38 +300,35 @@ LEDも変化せず`start()`へ到達しないように見えるため、変更�
 - UDP socketは`SO_REUSEADDR`を設定するが、正常運用ではUDP 40923の所有者を現在のTwister-Py process一つにする
 - 受信socketのbind完了前に送った最初のUDP packetは失われ得る。Hostは同一sessionの最初のtelemetryを受けるまでneutral packetと`set_telemetry`を再送する
 - Hostはsession IDが一致するtelemetryだけを採用する。これはUDP上の旧packetや別Hostを除外するためであり、孤児processを許容する仕組みではない
-- UDPには到達・順序・重複排除の保証がない。motionはlatest-only、stopとeventはsequence順で扱う
+- UDP自体には到達・順序保証がない。Hostと機体のqueueは全commandを`command_seq`順に扱い、機体は重複・古いsequenceを破棄する。自動再送は行わない
 - telemetryの設定上限と目標周期は50 Hzだが、設定値だけで実効50 Hzを保証しない
 - schedulerは遅れをFIFOとして蓄積せず、超過したdeadlineをskipする
 - FTP 21番portが開かなければDSPは転送できない。Lab遷移後もtimeoutする場合は機体電源・電池状態を確認する
 - 電池切れ直前の実機ではLab遷移が成功してもFTP接続がtimeoutした
 - Host側TX/RX workerは別OS processであり、終了時にjoinし、残存時だけterminateする
 - 機体controller commandの例外はHost Pythonへ直接返せない。Host APIの`True`はUDP送信経路への受理を表し、実機動作完了を表さない
-- 機体bridgeの`safe_call()`はcontroller例外でprogram全体が終了することを防ぐ。実機適用確認にはtelemetryの`applied_*`診断値または実測値を使う
+- 機体bridgeの`safe_call()`はcontroller例外でprogram全体が終了することを防ぐ。実機適用確認には実測telemetryを使う
 - 起動失敗時の診断関数は現在printだけを行い、車輪やジンバルを診断motionとして動かさない
 
 ### 現在の実測値
 
-2026-07-28の実機・Host測定値です。
+2026-07-29の実機・Host測定値です。測定時だけ追加した処理時間fieldは測定後に削除し、
+通常のtelemetry packetには診断情報を含めていません。
 
 | 測定項目 | 結果 |
 |---|---:|
-| Host UDP状態送信 | `49.78 Hz`（5秒、250 packet） |
-| 最新の変更前に実機から受信できたraw telemetry | `19.18 Hz` |
-| GUI表示更新 | `8.45 Hz`（旧process間formatter経路） |
-| x getter最大 | `9.66 ms` |
-| y getter最大 | `7.23 ms` |
-| yaw getter最大 | `7.85 ms` |
-| gimbal yaw getter最大 | `2.76 ms` |
-| gimbal pitch getter最大 | `1.54 ms` |
-| 5 getter合計最大 | `17.57 ms` |
-| UDP `sendto()`最大 | `2.95 ms` |
-| telemetry組み立て区間最大 | `194.54 ms`（共有lock待ちを含む） |
+| 実機からLAB-SDKが受信したraw telemetry | `50.01 Hz`（15秒、772 packet） |
+| raw sequence欠落 / 逆行 | `0 / 0` |
+| GUI telemetry更新 | `45.98 Hz`（716 update） |
+| telemetry main loop平均 | `19.83 ms` |
+| telemetry snapshot平均 | `0.031 ms` |
+| JSON組み立て平均 | `0.215 ms` |
+| UDP `sendto()`平均 / 最大 | `0.872 ms / 4.447 ms` |
+| x / y / yaw getter平均 | `0.854 / 0.926 / 0.776 ms` |
+| gimbal yaw / pitch getter平均 | `0.095 / 0.087 ms` |
 
-共有lock待ちが最大遅延だったため、telemetry送信側は受信状態をlockせずsnapshotするよう変更済みです。
-GUIもprocess間formatter queueを廃止し、最新値cacheを5 ms周期で表示するよう変更済みです。
-ただし、この2変更を含む最新DSPは実機の電池切れにより未転送であり、実効50 Hzは未確認です。
-充電後にDSP upload、Start、Start Bridge、raw受信周期、前進、ジンバルの順で再検証する必要があります。
+共有lock競合を減らし、5 getterを100 ms周期でずらして取得し、最新snapshotを50 Hz packetへまとめる構成で測定しました。
+ゼロ速度の安全条件でもHost command sequenceが実機telemetryへ反映され、GUIから実機までのUDP command経路を確認しています。
 
 ### 周期制御
 
@@ -339,40 +336,36 @@ GUIもprocess間formatter queueを廃止し、最新値cacheを5 ms周期で表�
 機体runtimeの`time.monotonic()`で進め、処理がdeadlineを超えた場合は遅れた周期をskipします。このため、
 getterやcommand処理時間が毎周期へ加算され続けるdriftを防ぎます。
 
-Hostは最新のchassis/gimbal速度状態を既定50 Hzで再送します。通常の`drive_speed()`は次の指令まで維持され、
-`timeout`指定時はHost timerが停止指令を送ります。Host通信が途絶えた場合は、機体側watchdogが最後の指令を減衰させて停止します。
+S1 Lab APIの`chassis_ctrl.move_with_speed()`と`gimbal_ctrl.rotate_with_speed()`は、
+1回の呼び出しで速度状態を設定し、次の速度指令または停止指令まで維持します。
+LAB-SDKも同じくAPI呼び出しごとにcommandを1回だけUDP送信し、Hostまたは実機bridgeによる周期再送や
+100 ms watchdogによる自動停止は行いません。
 
-Lab GUIの方向buttonは、押下時に対応componentの状態を一度設定し、その後はこの50 Hz streamで滑らかに維持します。
+Lab GUIの方向buttonは、押下時に対応componentの速度を1回設定します。
 button解放時には明示的な`stop()`を呼ばず、chassisまたはgimbalの該当速度状態だけを0へ更新します。
-周期送信自体は止めません。chassisとgimbalの状態・最終受信時刻・減衰処理は分離されるため、
+chassisとgimbalのcommandは別packetとして送信されるため、
 一方のcommandで他方の古い速度を再実行しません。
-GUI独自の短いpulse commandを連打する方式ではありません。
+GUIの描画loopやtimerから同じ速度commandを繰り返す方式ではありません。
 
-### bufferと優先度
+### bufferと順序
 
-車両制御では古い速度を後から再生しないことを優先します。
+すべてのLab API commandは1回の呼び出しを1回の順序付きUDP datagramとして扱います。
 
-- chassis/gimbal速度state: capacity 1のlatest-only。新しいstateが古いstateを置換
-- chassis/gimbal/global stop: 順序保持priority queue。独立した停止を上書きせず、通常eventより先に送信
-- stopより古い未送信event/state: sequenceを比較して破棄
-- stopより後に発行したcommand: sequence順を維持して送信
-- LED、発射、距離Action等のevent: 順序保持queue。1 loopで通常最大8件を送信
-- 機体RX: blocking受信後、待機中packetを最大64件drainし、motionは最新値へ集約
+- chassis/gimbal速度: API呼び出しごとに1回だけ順序保持queueへ投入
+- chassis/gimbal/global stop: 他のcommandと同じqueueへ投入し、先行commandを追い越さない
+- LED、発射、距離Action等のevent: 同じ順序保持queueへ投入
+- 機体RX: blocking受信後、待機中packetを最大64件drain
 - telemetry: 全fieldを一つのJSON datagramへまとめ、pipeや中間process queueを通さず送信
 - telemetry送信socket: 十分なkernel bufferを持つnon-blocking UDP。混雑時に古い送信待ちでcommand loopを停止させない
 - telemetry/UI: RX processの受信queueは8件に制限し、GUIは最新値一件だけをcacheする
-
-機体側は受信した速度packetをcontroller呼び出しごとのFIFOには入れず、chassisとgimbalの最新stateへそれぞれ集約します。
-停止時は同componentの保持stateもzeroへ変更するため、停止後に古いジンバルや車輪速度が再適用されません。
 
 DJI公式SDKの通常commandは、汎用のHost送信FIFOへ積まず`Client.send_msg()`からsocketへ即時送信されます。
 Actionも`ActionDispatcher`が実行中targetを管理し、同一targetのActionが実行中なら次をFIFOへ積まず例外にします。
 公式sourceにある`ACTION_QUEUE`定数と`action_type`引数は、調査対象commitの`send_action()`では送信分岐に使われていません。
 また`robomaster.dds.Subscriber`の`_msg_queue`は受信telemetryをcallbackへ渡すためのもので、制御command queueではありません。
 
-LAB-SDKには機体内DSPへのUDP転送が追加されます。Host TX threadはcommandを即時にsocketへ渡し、
-連続motionだけは最新値へ集約し、停止と単発commandは上限付きで順序を保持します。
-これは古い速度を遅れて再生せず、かつ停止や発射等を無制限に蓄積しないためのtransport上の差です。
+LAB-SDKには機体内DSPへのUDP転送が追加されます。Host TX processはAPI commandを順序どおり1回ずつsocketへ渡します。
+速度維持はHost再送ではなく、S1 Lab controllerの速度設定動作に任せます。
 
 ## 機体内bridge
 
@@ -385,7 +378,7 @@ LAB-SDKには機体内DSPへのUDP転送が追加されます。Host TX thread�
 5. MD5付きstart commandを送信し、起動待ち
 6. 機体内Pythonが単一processでUDP socketとcontroller schedulerを起動
 7. Hostが実測telemetry応答を確認
-8. 親schedulerがcommandを直列実行しtelemetryを取得
+8. command threadが受信順にcontroller APIを実行し、telemetry thread群が実測値を更新
 
 ネットワークから任意のcontroller/methodを`getattr`実行しません。Host commandは機体側の明示的な
 module/method mappingを通り、実機操作は
@@ -395,7 +388,7 @@ module/method mappingを通り、実機操作は
 ## 実測telemetry
 
 telemetryのposition、attitude、gimbal angleは送信指令のechoではなく、機体内getterの値です。
-現在のDSPは1 packetごとに次の5 getterを呼びます。
+現在のDSPは次の5 getterを100 ms周期で互いにずらして取得し、最新値のsnapshotを50 Hzで送ります。
 
 ```python
 x = chassis_ctrl.get_position_based_power_on(rm_define.chassis_forward)
@@ -431,7 +424,7 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 | 公式領域 | 状態 | S1での実装 |
 |---|---:|---|
 | `robot.Robot` lifecycle/mode | 対応/部分対応 | AppID接続、明示的Lab起動、3 robot mode |
-| chassis速度/停止 | 対応 | `move_with_speed`、Host周期再送、timeout |
+| chassis速度/停止 | 対応 | `move_with_speed`を1回実行し、次の速度指令または`stop`まで機体controllerが保持。公式互換`timeout`指定時だけHost timerが停止を発行 |
 | chassis wheel/PWM/stick overlay | 対応/部分対応 | Lab commandへallowlist mapping。PWM frequencyは未対応 |
 | chassis距離/角度Action | 部分対応 | distance/degree commandを有界の順序送信経路へ投入。公式progress/abortは取得不能 |
 | chassis position/velocity/attitude購読 | 実測部分対応 | 上記getter値を公式tuple形状でcallback |
@@ -472,12 +465,12 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 | 公式API | 機体側command |
 |---|---|
 | `Robot.set_robot_mode()` | `robot_ctrl.set_mode()` |
-| `chassis.drive_speed()` | `chassis_ctrl.move_with_speed()` |
+| `chassis.drive_speed()` | `chassis_ctrl.move_with_speed()`。1回設定し、次の速度指令まで維持 |
 | `chassis.drive_wheels()` | `chassis_ctrl.set_wheel_speed()` |
 | `chassis.move()` | `move_with_distance()` + `rotate_with_degree()` |
 | `chassis.stick_overlay()` | `enable_stick_overlay()` / `disable_stick_overlay()` |
 | `chassis.set_pwm_value()` | `chassis_ctrl.set_pwm_value()` |
-| `gimbal.drive_speed()` | `gimbal_ctrl.rotate_with_speed()` |
+| `gimbal.drive_speed()` | `gimbal_ctrl.rotate_with_speed()`。1回設定し、次の速度指令まで維持 |
 | `gimbal.recenter()` | `gimbal_ctrl.recenter()` |
 | `gimbal.move()` / `moveto()` | `rotate_with_degree()` / `angle_ctrl()` |
 | `blaster.fire()` | `gun_ctrl.fire_once()`または`led_ctrl.gun_led_on/off()` |
@@ -505,4 +498,4 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 
 ## English summary
 
-LAB-SDK is a standalone package and does not import or depend on the SOLO SDK. It exposes the official RoboMaster Python module/component shape while executing allowlisted stock-S1 Lab commands through a robot-side bridge. Host UDP TX and RX use separate OS processes. The robot uses one Twister-Py process with a blocking RX thread, a command thread, and a telemetry loop; no persistent child process or pipe is used. Robot-side threads share the CPython GIL and do not provide multi-core execution. Scheduling uses absolute deadlines and skips missed periods instead of accumulating work. Telemetry fields are sent together in one UDP JSON datagram. The configured 50 Hz rate is a target, not a guarantee; the latest lock-removal build still requires a charged-robot test. Unsupported EP/Tello hardware raises an explicit SDK exception.
+LAB-SDK is a standalone package and does not import or depend on the SOLO SDK. It exposes the official RoboMaster Python module/component shape while executing allowlisted stock-S1 Lab commands through a robot-side bridge. Each API command is sent once in order; chassis and gimbal speed persist in the stock Lab controllers until a later speed or stop command. Host UDP TX and RX use separate OS processes. The robot uses one Twister-Py process with a blocking RX thread, a command thread, and a telemetry loop; no persistent child process or pipe is used. Robot-side threads share the CPython GIL and do not provide multi-core execution. Telemetry scheduling uses absolute deadlines and sends all fields together in one UDP JSON datagram. Unsupported EP/Tello hardware raises an explicit SDK exception.

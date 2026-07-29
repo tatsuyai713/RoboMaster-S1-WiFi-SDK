@@ -64,9 +64,6 @@ class Robot:
             "gimbal_yaw": 0.0,
         }
         self._command_lock = threading.RLock()
-        self._command_stop = threading.Event()
-        self._command_wake = threading.Event()
-        self._command_thread: threading.Thread | None = None
         self._lab_keepalive_stop = threading.Event()
         self._lab_keepalive_thread: threading.Thread | None = None
         self._telemetry_requests: dict[str, tuple[set[str], int]] = {}
@@ -443,13 +440,11 @@ class Robot:
             raise RuntimeError("Lab bridge could not arm the current Host session")
         self.bridge.stop_robot()
         self._sync_telemetry_requests()
-        self.start_command_stream()
         self._host_bridge_started = True
 
     def stop_lab_bridge(self) -> None:
         if not self._host_bridge_started and not any(self.bridge.worker_pids.values()):
             return
-        self.stop_command_stream()
         try:
             self.bridge.stop_robot()
         except Exception:
@@ -511,75 +506,9 @@ class Robot:
         time.sleep(0.01)
         self.base.send_duss(0x02, 0x09, 0x00, 0x3F, 0x04, bytes.fromhex("000300"))
 
-    def start_command_stream(self) -> None:
-        if self._command_thread is not None:
-            if self._command_thread.is_alive():
-                return
-            self._command_thread = None
-        with self._command_lock:
-            self._command.update(
-                {
-                    "x": 0.0,
-                    "y": 0.0,
-                    "z": 0.0,
-                    "gimbal_pitch": 0.0,
-                    "gimbal_yaw": 0.0,
-                }
-            )
-        self.bridge.prime(count=1)
-        self._command_stop.clear()
-        self._command_wake.clear()
-        self._command_thread = threading.Thread(
-            target=self._command_loop,
-            name="robomaster-lab-command",
-            daemon=True,
-        )
-        self._command_thread.start()
-
-    def _command_loop(self) -> None:
-        next_telemetry_sync = time.monotonic()
-        while not self._command_stop.is_set():
-            now = time.monotonic()
-            telemetry_timeout = max(0.0, next_telemetry_sync - now)
-            woke = self._command_wake.wait(telemetry_timeout)
-            self._command_wake.clear()
-            if self._command_stop.is_set():
-                break
-            now = time.monotonic()
-            if now >= next_telemetry_sync:
-                self._sync_telemetry_requests()
-                next_telemetry_sync += 1.0
-                if next_telemetry_sync <= now:
-                    next_telemetry_sync += int(now - next_telemetry_sync) + 1
-            if not woke:
-                continue
-            with self._command_lock:
-                command = dict(self._command)
-            try:
-                self.bridge.send(**command)
-            except Exception:
-                if self.debug:
-                    import traceback
-
-                    traceback.print_exc()
-
-    def stop_command_stream(self) -> None:
-        self._command_stop.set()
-        self._command_wake.set()
-        if self._command_thread is not None:
-            self._command_thread.join(timeout=1.0)
-        self._command_thread = None
-        try:
-            self.bridge.send(stop=True, x=0.0, y=0.0, z=0.0, gimbal_pitch=0.0, gimbal_yaw=0.0)
-        except Exception:
-            pass
-
     def update_command(self, **values: float) -> bool:
         with self._command_lock:
             self._command.update(values)
-        if self._command_thread is not None and self._command_thread.is_alive():
-            self._command_wake.set()
-            return True
         try:
             return self.bridge.send(**values)
         except Exception:
