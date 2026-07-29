@@ -75,13 +75,12 @@ def build_gimbal_velocity_payload(pitch: float, yaw: float) -> bytes:
 
 
 def looks_like_video_fragment(payload: bytes) -> bool:
-    if len(payload) < 28:
+    if len(payload) <= 20:
         return False
-    if payload[0] & 0x80 == 0:
-        return False
-    if payload[2:4] == b"\x00\x00":
-        return False
-    return payload[6] == 0x02
+    # Bytes 0..1 encode the outer packet length. The high bit in byte 0 is
+    # therefore clear on short final fragments and must not be used as a
+    # stream marker. Video uses channel 0x02 and a nonzero outer stream tag.
+    return payload[2:4] != b"\x00\x00" and payload[6] == 0x02
 
 
 @dataclass(frozen=True)

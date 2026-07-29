@@ -225,15 +225,28 @@ class OfficialApiContractTests(unittest.TestCase):
     def test_video_fragment_filter_accepts_only_video_channel(self) -> None:
         video = bytearray(40)
         video[0] = 0xC0
-        video[2:4] = b"\x6f\x73"
+        video[2:4] = b"\x7f\x70"
         video[6] = 0x02
         non_video = bytearray(video)
         non_video[6] = 0x03
+        final_fragment = bytearray(video)
+        final_fragment[0] = 0x51
 
         self.assertTrue(base_protocol.looks_like_video_fragment(bytes(video)))
+        self.assertTrue(
+            base_protocol.looks_like_video_fragment(bytes(final_fragment))
+        )
         self.assertFalse(
             base_protocol.looks_like_video_fragment(bytes(non_video))
         )
+
+    def test_video_fragment_filter_rejects_zero_outer_header(self) -> None:
+        packet = bytearray(40)
+        packet[0] = 0xC0
+        packet[2:4] = b"\x00\x00"
+        packet[6] = 0x02
+
+        self.assertFalse(base_protocol.looks_like_video_fragment(bytes(packet)))
 
 
 if __name__ == "__main__":
