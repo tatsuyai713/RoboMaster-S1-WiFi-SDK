@@ -94,24 +94,33 @@ class LabBridgeTemplateTests(unittest.TestCase):
         )[0]
         self.assertNotIn("time_module.sleep(", telemetry_sender)
 
-    def test_robot_bridge_uses_one_process_with_io_and_sampler_threads(self) -> None:
+    def test_robot_bridge_samples_every_field_in_the_telemetry_loop(self) -> None:
         self.assertNotIn("start_io_processes", self.source)
         self.assertNotIn("receiver_child_code", self.source)
         self.assertNotIn('Popen(["/data/python_files/bin/python"', self.source)
         self.assertIn('root_me("threading")', self.source)
-        self.assertEqual(self.source.count("start_new_thread("), 7)
+        self.assertEqual(self.source.count("start_new_thread("), 2)
         self.assertIn("rx.setblocking(True)", self.source)
         self.assertIn(
-            "telemetry_values = read_telemetry_values(state)",
+            "telemetry_values = read_telemetry_values(state, sample_time)",
             self.source,
         )
         self.assertIn("tx.sendto(", self.source)
         telemetry_sender = self.source.split("def send_telemetry", 1)[1].split(
             "def start", 1
         )[0]
-        self.assertNotIn("get_position_based_power_on", telemetry_sender)
-        self.assertNotIn("get_attitude", telemetry_sender)
-        self.assertNotIn("get_axis_angle", telemetry_sender)
+        self.assertIn("read_telemetry_values(state, sample_time)", telemetry_sender)
+        telemetry_reader = self.source.split("def read_telemetry_values", 1)[1].split(
+            "def build_telemetry_text", 1
+        )[0]
+        self.assertEqual(
+            telemetry_reader.count("chassis_ctrl.get_position_based_power_on"),
+            2,
+        )
+        self.assertEqual(telemetry_reader.count("chassis_ctrl.get_attitude"), 1)
+        self.assertEqual(telemetry_reader.count("gimbal_ctrl.get_axis_angle"), 2)
+        self.assertNotIn("TELEMETRY_SAMPLE_PERIOD_SEC", self.source)
+        self.assertNotIn("sample_telemetry_value", self.source)
 
     def test_motion_commands_follow_persistent_lab_api_semantics(self) -> None:
         self.assertNotIn("COMMAND_HOLD_SEC", self.source)

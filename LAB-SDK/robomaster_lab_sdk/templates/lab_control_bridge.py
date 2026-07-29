@@ -1,7 +1,6 @@
 COMMAND_PORT = __COMMAND_PORT__
 TELEMETRY_PORT = __TELEMETRY_PORT__
 TELEMETRY_PERIOD_SEC = __TELEMETRY_PERIOD_SEC__
-TELEMETRY_SAMPLE_PERIOD_SEC = 0.1
 MAX_CHASSIS_SPEED = __MAX_CHASSIS_SPEED__
 MAX_CHASSIS_YAW_SPEED = __MAX_CHASSIS_YAW_SPEED__
 MAX_GIMBAL_SPEED = __MAX_GIMBAL_SPEED__
@@ -537,59 +536,54 @@ def apply_command(command, time_module):
         apply_gimbal_motion(command)
 
 
-def sample_telemetry_value(
-    state,
-    time_module,
-    select_module,
-    sample_offset,
-    name,
-    getter,
-    argument,
-    velocity_name,
-):
-    next_sample_time = time_module.time() + sample_offset
-    previous_value = None
-    previous_time = None
-    while state["running"]:
-        wait_time = next_sample_time - time_module.time()
-        if wait_time > 0:
-            select_module.select([], [], [], wait_time)
-        sample_time = time_module.time()
-        value = value_number(getter, argument)
-        velocity = None
-        if (
-            velocity_name
-            and value is not None
-            and previous_value is not None
-            and previous_time is not None
-            and sample_time > previous_time
-        ):
-            velocity = (value - previous_value) / (sample_time - previous_time)
-        if value is not None:
-            previous_value = value
-            previous_time = sample_time
-        lock = state["telemetry_lock"]
-        lock.acquire()
-        try:
-            state["telemetry_values"][name] = value
-            if velocity_name:
-                state["telemetry_values"][velocity_name] = velocity
-        finally:
-            lock.release()
-        next_sample_time += TELEMETRY_SAMPLE_PERIOD_SEC
-        now = time_module.time()
-        if next_sample_time <= now:
-            missed_ticks = int((now - next_sample_time) / TELEMETRY_SAMPLE_PERIOD_SEC) + 1
-            next_sample_time += missed_ticks * TELEMETRY_SAMPLE_PERIOD_SEC
+def read_telemetry_values(state, sample_time):
+    x = value_number(
+        chassis_ctrl.get_position_based_power_on,
+        rm_define.chassis_forward,
+    )
+    y = value_number(
+        chassis_ctrl.get_position_based_power_on,
+        rm_define.chassis_translation,
+    )
+    yaw = value_number(chassis_ctrl.get_attitude, rm_define.chassis_yaw)
+    gimbal_yaw = value_number(
+        gimbal_ctrl.get_axis_angle,
+        rm_define.gimbal_axis_yaw,
+    )
+    gimbal_pitch = value_number(
+        gimbal_ctrl.get_axis_angle,
+        rm_define.gimbal_axis_pitch,
+    )
 
+    vx = None
+    previous_x = state["previous_x"]
+    previous_x_time = state["previous_x_time"]
+    if x is not None and previous_x is not None and previous_x_time is not None:
+        if sample_time > previous_x_time:
+            vx = (x - previous_x) / (sample_time - previous_x_time)
+    if x is not None:
+        state["previous_x"] = x
+        state["previous_x_time"] = sample_time
 
-def read_telemetry_values(state):
-    lock = state["telemetry_lock"]
-    lock.acquire()
-    try:
-        return state["telemetry_values"].copy()
-    finally:
-        lock.release()
+    vy = None
+    previous_y = state["previous_y"]
+    previous_y_time = state["previous_y_time"]
+    if y is not None and previous_y is not None and previous_y_time is not None:
+        if sample_time > previous_y_time:
+            vy = (y - previous_y) / (sample_time - previous_y_time)
+    if y is not None:
+        state["previous_y"] = y
+        state["previous_y_time"] = sample_time
+
+    return {
+        "x": x,
+        "y": y,
+        "yaw": yaw,
+        "vx": vx,
+        "vy": vy,
+        "gimbal_yaw": gimbal_yaw,
+        "gimbal_pitch": gimbal_pitch,
+    }
 
 
 def build_telemetry_text(sequence, time_ms, session_id, values, command_seq):
@@ -689,11 +683,12 @@ def send_telemetry(state, tx, time_module, select_module):
         wait_time = next_send_time - time_module.time()
         if wait_time > 0:
             select_module.select([], [], [], wait_time)
-        telemetry_values = read_telemetry_values(state)
+        sample_time = time_module.time()
+        telemetry_values = read_telemetry_values(state, sample_time)
         sequence = state["sequence"]
         telemetry_text = build_telemetry_text(
             sequence,
-            int(time_module.time() * 1000),
+            int(sample_time * 1000),
             state["session_id"],
             telemetry_values,
             state["last_command_seq"],
@@ -753,88 +748,17 @@ def start():
             "session_id": 0,
             "last_command_seq": 0,
             "incoming_lock": thread_module.allocate_lock(),
-            "telemetry_lock": thread_module.allocate_lock(),
             "incoming_commands": [],
             "incoming_command_head": 0,
             "command_event": threading_module.Event(),
             "running": True,
-            "telemetry_values": {
-                "x": None,
-                "y": None,
-                "yaw": None,
-                "vx": None,
-                "vy": None,
-                "gimbal_yaw": None,
-                "gimbal_pitch": None,
-            },
+            "previous_x": None,
+            "previous_x_time": None,
+            "previous_y": None,
+            "previous_y_time": None,
         }
         thread_module.start_new_thread(receive_commands, (rx, state, json_module, time_module))
         thread_module.start_new_thread(control_commands, (state, time_module))
-        thread_module.start_new_thread(
-            sample_telemetry_value,
-            (
-                state,
-                time_module,
-                select_module,
-                0.01,
-                "x",
-                chassis_ctrl.get_position_based_power_on,
-                rm_define.chassis_forward,
-                "vx",
-            ),
-        )
-        thread_module.start_new_thread(
-            sample_telemetry_value,
-            (
-                state,
-                time_module,
-                select_module,
-                0.03,
-                "y",
-                chassis_ctrl.get_position_based_power_on,
-                rm_define.chassis_translation,
-                "vy",
-            ),
-        )
-        thread_module.start_new_thread(
-            sample_telemetry_value,
-            (
-                state,
-                time_module,
-                select_module,
-                0.05,
-                "yaw",
-                chassis_ctrl.get_attitude,
-                rm_define.chassis_yaw,
-                None,
-            ),
-        )
-        thread_module.start_new_thread(
-            sample_telemetry_value,
-            (
-                state,
-                time_module,
-                select_module,
-                0.07,
-                "gimbal_yaw",
-                gimbal_ctrl.get_axis_angle,
-                rm_define.gimbal_axis_yaw,
-                None,
-            ),
-        )
-        thread_module.start_new_thread(
-            sample_telemetry_value,
-            (
-                state,
-                time_module,
-                select_module,
-                0.09,
-                "gimbal_pitch",
-                gimbal_ctrl.get_axis_angle,
-                rm_define.gimbal_axis_pitch,
-                None,
-            ),
-        )
         send_telemetry(state, tx, time_module, select_module)
     except Exception as exc:
         print("child udp bridge failed:", str(exc))

@@ -330,7 +330,9 @@ LEDも変化せず`start()`へ到達しないように見えるため、変更�
 | x / y / yaw getter平均 | `0.854 / 0.926 / 0.776 ms` |
 | gimbal yaw / pitch getter平均 | `0.095 / 0.087 ms` |
 
-共有lock競合を減らし、5 getterを100 ms周期でずらして取得し、最新snapshotを50 Hz packetへまとめる構成で測定しました。
+この測定は、5 getterを100 ms周期でずらして取得し、最新snapshotを50 Hz packetへまとめていた旧構成の
+UDP packet周期です。packetの`sequence`は50 Hzでも、各fieldの取得上限は10 Hzだったため、
+field freshnessの50 Hzを示す測定ではありません。現行構成ではこのsnapshot再送方式を廃止しています。
 ゼロ速度の安全条件でもHost command sequenceが実機telemetryへ反映され、GUIから実機までのUDP command経路を確認しています。
 
 ### 周期制御
@@ -404,7 +406,7 @@ LAB-SDKには機体内DSPへのUDP転送が追加されます。Host TX process�
 5. MD5付きstart commandを送信し、起動待ち
 6. 機体内Pythonが単一processでUDP socketとcontroller schedulerを起動
 7. Hostが実測telemetry応答を確認
-8. command threadが受信順にcontroller APIを実行し、telemetry thread群が実測値を更新
+8. command threadが受信順にcontroller APIを実行し、telemetry main loopが全実測値を取得して送信
 
 ネットワークから任意のcontroller/methodを`getattr`実行しません。Host commandは機体側の明示的な
 module/method mappingを通り、実機操作は
@@ -414,7 +416,9 @@ module/method mappingを通り、実機操作は
 ## 実測telemetry
 
 telemetryのposition、attitude、gimbal angleは送信指令のechoではなく、機体内getterの値です。
-現在のDSPは次の5 getterを100 ms周期で互いにずらして取得し、最新値のsnapshotを50 Hzで送ります。
+現在のDSPは次の5 getterを各telemetry deadlineで連続して呼び出し、その場で一つのpacketへまとめます。
+既定の`telemetry_period_sec=0.02`では、全fieldの取得とpacket送信の双方を50 Hzで実行します。
+別周期のsnapshot cacheは使用せず、`sequence`だけを更新して古い値を再送する経路はありません。
 
 ```python
 x = chassis_ctrl.get_position_based_power_on(rm_define.chassis_forward)
@@ -432,7 +436,7 @@ gimbal_pitch = gimbal_ctrl.get_axis_angle(rm_define.gimbal_axis_pitch)
 
 | API | callback data |
 |---|---|
-| `chassis.sub_position(cs, freq, callback)` | `(x, y, yaw)`。`cs=0`は購読開始値を原点化 |
+| `chassis.sub_position(cs, freq, callback)` | `(x, y, z)`。`z`は実測したZ軸回転位置、`cs=0`は購読開始値を原点化 |
 | `chassis.sub_velocity(freq, callback)` | `(None, None, None, vx, vy, None)` |
 | `chassis.sub_attitude(freq, callback)` | `(yaw, None, None)` |
 | `gimbal.sub_angle(freq, callback)` | `(pitch, yaw, None, None)` |
@@ -459,7 +463,7 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 | gimbal角度購読 | 実測部分対応 | pitch/yaw実測値、ground角は`None` |
 | blaster | 対応/部分対応 | IRは`ir_blaster_ctrl.fire_once()`、waterは`gun_ctrl.fire_once()` |
 | LED | 対応/部分対応 | top/bottom component、effect、single LED |
-| camera video/audio | 対応/部分対応 | 独立基礎Wi-Fi pathのH.264、Opus、48 kHz mono PCM、WAV録音 |
+| camera video/audio | 対応/部分対応 | 公式`0x3f/0xd2` stream開始・停止、App sessionのH.264映像channel選別、UDP一括drain、低遅延1-frame queue、Opus、48 kHz mono PCM、WAV録音 |
 | battery/armor event | 部分対応 | 基礎Wi-Fi telemetry/eventを利用 |
 | vision command | 部分対応 | enable/disable/color/aim。認識結果callbackは未対応 |
 | distance sensor command | 部分対応 | measure enable/disable。距離結果callbackは未対応 |

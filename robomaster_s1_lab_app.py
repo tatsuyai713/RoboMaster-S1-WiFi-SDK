@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import multiprocessing as mp
 from pathlib import Path
 import queue
 import sys
@@ -29,11 +28,6 @@ from robomaster import blaster, robot  # noqa: E402
 from robomaster_lab_sdk import gui as lab_gui  # noqa: E402
 
 try:
-    import av
-except ImportError:  # pragma: no cover - optional video decoder
-    av = None
-
-try:
     from PIL import Image, ImageTk
 except ImportError:  # pragma: no cover - optional GUI image display
     Image = None
@@ -41,39 +35,8 @@ except ImportError:  # pragma: no cover - optional GUI image display
 
 LAB_DIR = APP_DIR / "lab"
 DEFAULT_DSP_NAME = lab_gui.DEFAULT_DSP_NAME
-
-
-def video_decoder_process(
-    input_queue,
-    output_queue,
-    stop_event,
-) -> None:  # noqa: ANN001
-    if av is None or Image is None:
-        return
-    codec = av.CodecContext.create("h264", "r")
-    while not stop_event.is_set():
-        try:
-            chunk = input_queue.get(timeout=0.1)
-        except queue.Empty:
-            continue
-        if chunk is None:
-            break
-        try:
-            for packet in codec.parse(chunk):
-                for frame in codec.decode(packet):
-                    image = frame.to_image().convert("RGB")
-                    item = (image.width, image.height, image.tobytes())
-                    while True:
-                        try:
-                            output_queue.put_nowait(item)
-                            break
-                        except queue.Full:
-                            try:
-                                output_queue.get_nowait()
-                            except queue.Empty:
-                                break
-        except Exception:
-            continue
+MAX_UI_CHASSIS_YAW_SPEED = 120.0
+MAX_UI_GIMBAL_SPEED = 120.0
 
 
 class LabApp(tk.Tk):
@@ -93,24 +56,18 @@ class LabApp(tk.Tk):
         self.lab_exiting = False
         self.bridge_starting = False
         self.current_action_group: str | None = None
-        self.direct_telemetry_lock = threading.Lock()
-        self.direct_telemetry_cache: dict[str, float] = {}
+        self.telemetry_lock = threading.Lock()
+        self.telemetry_values: dict[str, float | None] = {}
+        self.telemetry_sequence = 0
         self.pending_telemetry = None
         self.last_dsp_md5: str | None = None
         self.last_lab_guid: str | None = None
         self.last_lab_sign: str | None = None
         self.last_lab_guid_marker: int | None = None
-        self.mp_context = mp.get_context("spawn")
-        self.video_stop = self.mp_context.Event()
-        self.video_in = self.mp_context.Queue(maxsize=2048)
-        self.video_out = self.mp_context.Queue(maxsize=2)
-        self.video_decoder = self.mp_context.Process(
-            target=video_decoder_process,
-            args=(self.video_in, self.video_out, self.video_stop),
-            name="robomaster-lab-h264-decoder",
-            daemon=True,
-        )
-        self.video_decoder.start()
+        self.video_stop = threading.Event()
+        self.video_frames: queue.Queue = queue.Queue(maxsize=1)
+        self.video_reader: threading.Thread | None = None
+        self.video_error_reported = False
         self.video_photo = None
 
         self.robot_ip_var = tk.StringVar(value=args.robot_ip)
@@ -275,14 +232,14 @@ class LabApp(tk.Tk):
         self._motion_button(panel, "Right", 5, 2, "chassis", lambda: self.drive_chassis(y=self.speed_var.get()))
         self._motion_button(panel, "Back", 6, 1, "chassis", lambda: self.drive_chassis(x=-self.speed_var.get()))
 
-        self._motion_button(panel, "Turn L", 7, 0, "chassis_turn", lambda: self.turn_chassis(-self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
-        self._motion_button(panel, "Turn R", 7, 2, "chassis_turn", lambda: self.turn_chassis(self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
+        self._motion_button(panel, "Turn L", 7, 0, "chassis_turn", lambda: self.turn_chassis(-self.yaw_var.get() * MAX_UI_CHASSIS_YAW_SPEED))
+        self._motion_button(panel, "Turn R", 7, 2, "chassis_turn", lambda: self.turn_chassis(self.yaw_var.get() * MAX_UI_CHASSIS_YAW_SPEED))
 
-        self._motion_button(panel, "Gimbal Up", 8, 1, "gimbal", lambda: self.drive_gimbal(pitch=self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
-        self._motion_button(panel, "Gimbal Left", 9, 0, "gimbal", lambda: self.drive_gimbal(yaw=-self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
+        self._motion_button(panel, "Gimbal Up", 8, 1, "gimbal", lambda: self.drive_gimbal(pitch=self.gimbal_var.get() * MAX_UI_GIMBAL_SPEED))
+        self._motion_button(panel, "Gimbal Left", 9, 0, "gimbal", lambda: self.drive_gimbal(yaw=-self.gimbal_var.get() * MAX_UI_GIMBAL_SPEED))
         ttk.Button(panel, text="Gimbal Stop", command=self.send_gimbal_stop).grid(row=9, column=1, sticky="ew", padx=3, pady=3)
-        self._motion_button(panel, "Gimbal Right", 9, 2, "gimbal", lambda: self.drive_gimbal(yaw=self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
-        self._motion_button(panel, "Gimbal Down", 10, 1, "gimbal", lambda: self.drive_gimbal(pitch=-self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
+        self._motion_button(panel, "Gimbal Right", 9, 2, "gimbal", lambda: self.drive_gimbal(yaw=self.gimbal_var.get() * MAX_UI_GIMBAL_SPEED))
+        self._motion_button(panel, "Gimbal Down", 10, 1, "gimbal", lambda: self.drive_gimbal(pitch=-self.gimbal_var.get() * MAX_UI_GIMBAL_SPEED))
 
         ttk.Button(panel, text="LED GUN", command=lambda: self.fire("led")).grid(row=11, column=0, columnspan=1, sticky="ew", padx=3, pady=(10, 3))
         ttk.Button(panel, text="Physical GUN", command=lambda: self.fire("physical")).grid(row=11, column=1, columnspan=2, sticky="ew", padx=3, pady=(10, 3))
@@ -311,8 +268,8 @@ class LabApp(tk.Tk):
         self.video_label = ttk.Label(panel, text="No video frame decoded", anchor="center")
         self.video_label.grid(row=0, column=0, sticky="nsew")
         ttk.Label(panel, textvariable=self.video_size_var, anchor="e").grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        if av is None or Image is None or ImageTk is None:
-            self.video_size_var.set("Install pyav and pillow to display H.264")
+        if Image is None or ImageTk is None:
+            self.video_size_var.set("Install pillow to display video")
         return panel
 
     def log(self, message: str) -> None:
@@ -342,14 +299,14 @@ class LabApp(tk.Tk):
         self.status_var.set(f"Found {len(values)} robot(s)" if values else "No robot found")
 
     def upload_program(self) -> None:
-        if self.robot is None or not self.robot.connected:
+        if self.robot is None or not self.robot.is_initialized:
             messagebox.showerror("Upload", "Connect to the robot before uploading the Lab program")
             return
         self.status_var.set("Uploading Lab program...")
         threading.Thread(target=self._upload_worker, daemon=True).start()
 
     def enter_lab(self) -> None:
-        if self.robot is None or not self.robot.connected:
+        if self.robot is None or not self.robot.is_initialized:
             messagebox.showerror("Enter Lab", "Connect to the robot before entering Lab mode")
             return
         try:
@@ -363,7 +320,7 @@ class LabApp(tk.Tk):
 
     def _upload_worker(self) -> None:
         try:
-            if self.robot is None or not self.robot.connected:
+            if self.robot is None or not self.robot.is_initialized:
                 raise RuntimeError("Connect to the robot before uploading the Lab program")
             digest = self.robot.upload_lab_bridge()
             self.last_dsp_md5 = digest
@@ -376,7 +333,7 @@ class LabApp(tk.Tk):
         self.after(0, lambda: self.log(f"[upload] LAB-SDK Robot.upload_lab_bridge md5={digest}"))
 
     def start_lab_program(self) -> None:
-        if self.robot is None or not self.robot.connected:
+        if self.robot is None or not self.robot.is_initialized:
             messagebox.showerror("Start", "Connect to the robot before starting the Lab program")
             return
         if self.program_starting:
@@ -411,7 +368,7 @@ class LabApp(tk.Tk):
         self.status_var.set("Start failed")
 
     def stop_lab_program(self) -> None:
-        if self.robot is None or not self.robot.connected:
+        if self.robot is None or not self.robot.is_initialized:
             messagebox.showerror("Stop", "Connect to the robot before stopping the Lab program")
             return
         try:
@@ -428,7 +385,7 @@ class LabApp(tk.Tk):
         )
 
     def exit_lab(self) -> None:
-        if self.robot is None or not self.robot.connected:
+        if self.robot is None or not self.robot.is_initialized:
             messagebox.showerror("Exit Lab", "Connect to the robot before exiting Lab mode")
             return
         if self.lab_exiting:
@@ -464,7 +421,7 @@ class LabApp(tk.Tk):
         self.status_var.set("Exit Lab failed")
 
     def connect(self) -> None:
-        if self.connecting or (self.robot is not None and self.robot.connected):
+        if self.connecting or (self.robot is not None and self.robot.is_initialized):
             return
         settings = {
             "appid": self.appid_var.get(),
@@ -485,10 +442,29 @@ class LabApp(tk.Tk):
     def _connect_worker(self, settings: dict) -> None:
         try:
             lab_robot = robot.Robot(**settings)
-            lab_robot.on("video", self.on_h264)
-            lab_robot.on("telemetry", self.queue_telemetry)
-            lab_robot.base.on("odometry", self.queue_odometry)
             lab_robot.initialize()
+            if not lab_robot.camera.start_video_stream(
+                display=False,
+                resolution="720p",
+            ):
+                raise RuntimeError("Camera video stream could not be started")
+            lab_robot.chassis.sub_position(
+                cs=1,
+                freq=50,
+                callback=self.queue_position,
+            )
+            lab_robot.chassis.sub_velocity(
+                freq=50,
+                callback=self.queue_velocity,
+            )
+            lab_robot.chassis.sub_attitude(
+                freq=50,
+                callback=self.queue_attitude,
+            )
+            lab_robot.gimbal.sub_angle(
+                freq=50,
+                callback=self.queue_gimbal_angle,
+            )
         except Exception as exc:
             message = str(exc)
             self.after(0, lambda: self._connect_failed(message))
@@ -498,8 +474,9 @@ class LabApp(tk.Tk):
     def _connected(self, lab_robot: robot.Robot) -> None:
         self.connecting = False
         self.robot = lab_robot
-        if lab_robot.robot_ip:
-            self.robot_ip_var.set(lab_robot.robot_ip)
+        self._start_video_reader(lab_robot)
+        if lab_robot.ip:
+            self.robot_ip_var.set(lab_robot.ip)
         self.status_var.set("Connected. Enter Lab, upload, then start the Lab program.")
         self.log("[connect] robot connection established")
 
@@ -512,7 +489,12 @@ class LabApp(tk.Tk):
         if self.bridge is not None and not self.closing:
             messagebox.showerror("Disconnect", "Stop Bridge before disconnecting")
             return
+        self._stop_video_reader()
         if self.robot is not None:
+            try:
+                self.robot.camera.stop_video_stream()
+            except Exception as exc:
+                self.log(f"[camera-stop] {exc}")
             try:
                 self.robot.close()
             except Exception as exc:
@@ -522,7 +504,7 @@ class LabApp(tk.Tk):
         self.status_var.set("Disconnected")
 
     def start_bridge(self) -> None:
-        if self.robot is None or not self.robot.connected:
+        if self.robot is None or not self.robot.is_initialized:
             messagebox.showerror("Start Bridge", "Connect and start the Lab program first")
             return
         if not self.program_running:
@@ -673,32 +655,35 @@ class LabApp(tk.Tk):
         except Exception as exc:
             self.log(f"[fire] {exc}")
 
-    def queue_telemetry(self, value) -> None:  # noqa: ANN001
-        values = dict(value.values)
-        with self.direct_telemetry_lock:
-            values.update(self.direct_telemetry_cache)
-            self.pending_telemetry = (
-                int(value.sequence),
-                int(value.timestamp_ms),
-                values,
-            )
+    def queue_position(self, value) -> None:  # noqa: ANN001
+        with self.telemetry_lock:
+            self.telemetry_values["x"] = value[0]
+            self.telemetry_values["y"] = value[1]
 
-    def queue_odometry(self, value) -> None:  # noqa: ANN001
-        floats = value.floats
-        update = {
-            "x": floats[0] if len(floats) > 0 else 0.0,
-            "y": floats[1] if len(floats) > 1 else 0.0,
-            "yaw": value.heading_like if value.heading_like is not None else 0.0,
-            "vx": floats[2] if len(floats) > 2 else 0.0,
-            "vy": floats[3] if len(floats) > 3 else 0.0,
-        }
-        with self.direct_telemetry_lock:
-            self.direct_telemetry_cache.update(update)
+    def queue_velocity(self, value) -> None:  # noqa: ANN001
+        with self.telemetry_lock:
+            self.telemetry_values["vx"] = value[3]
+            self.telemetry_values["vy"] = value[4]
+
+    def queue_attitude(self, value) -> None:  # noqa: ANN001
+        with self.telemetry_lock:
+            self.telemetry_values["yaw"] = value[0]
+
+    def queue_gimbal_angle(self, value) -> None:  # noqa: ANN001
+        with self.telemetry_lock:
+            self.telemetry_values["gimbal_pitch"] = value[0]
+            self.telemetry_values["gimbal_yaw"] = value[1]
+            self.telemetry_sequence = self.telemetry_sequence + 1
+            self.pending_telemetry = (
+                self.telemetry_sequence,
+                int(time.time() * 1000),
+                self.telemetry_values.copy(),
+            )
 
     def _poll_telemetry(self) -> None:
         if self.closing:
             return
-        with self.direct_telemetry_lock:
+        with self.telemetry_lock:
             latest = self.pending_telemetry
             self.pending_telemetry = None
         if latest is not None:
@@ -708,23 +693,23 @@ class LabApp(tk.Tk):
                 for key, item in values.items()
                 if item is not None
             }
-            telemetry = lab_gui.LabTelemetry(
-                sequence=sequence,
-                timestamp_ms=timestamp_ms,
-                values=values,
-            )
-            self.on_telemetry(telemetry, formatted)
+            self.on_telemetry(sequence, timestamp_ms, values, formatted)
         self.telemetry_job = self.after(5, self._poll_telemetry)
 
-    def on_telemetry(self, value, formatted=None) -> None:  # noqa: ANN001
-        values = value.values
+    def on_telemetry(
+        self,
+        sequence: int,
+        timestamp_ms: int,
+        values: dict,
+        formatted=None,
+    ) -> None:  # noqa: ANN001
         formatted = formatted or {}
-        self.status_var.set(f"Telemetry received: seq={value.sequence}")
+        self.status_var.set(f"Telemetry received: sample={sequence}")
         for key, var in self.telemetry_vars.items():
             if key == "seq":
-                var.set(str(value.sequence))
+                var.set(str(sequence))
             elif key == "time_ms":
-                var.set(str(value.timestamp_ms))
+                var.set(str(timestamp_ms))
             elif key in formatted:
                 var.set(formatted[key])
             else:
@@ -734,18 +719,59 @@ class LabApp(tk.Tk):
                 elif item is not None:
                     var.set(str(item))
 
-    def on_h264(self, payload: bytes) -> None:
-        try:
-            self.video_in.put_nowait(payload)
-        except queue.Full:
+    def _start_video_reader(self, lab_robot: robot.Robot) -> None:
+        self._stop_video_reader()
+        self.video_stop.clear()
+        self.video_error_reported = False
+        self.video_reader = threading.Thread(
+            target=self._video_reader_loop,
+            args=(lab_robot,),
+            name="robomaster-camera-reader",
+            daemon=True,
+        )
+        self.video_reader.start()
+
+    def _stop_video_reader(self) -> None:
+        self.video_stop.set()
+        reader = self.video_reader
+        self.video_reader = None
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=1.0)
+
+    def _video_reader_loop(self, lab_robot: robot.Robot) -> None:
+        while not self.video_stop.is_set():
             try:
-                self.video_in.get_nowait()
-            except queue.Empty:
-                pass
+                video_frame = lab_robot.camera.read_video_frame(
+                    timeout=0.2,
+                    strategy="newest",
+                )
+                if video_frame is None:
+                    continue
+                image = video_frame.to_image().convert("RGB")
+            except Exception as exc:
+                if not self.video_error_reported:
+                    self.video_error_reported = True
+                    message = str(exc)
+                    self.after(
+                        0,
+                        lambda: self.status_var.set(
+                            f"Camera decode failed: {message}"
+                        ),
+                    )
+                continue
+            width, height = image.size
+            item = (width, height, image.tobytes())
             try:
-                self.video_in.put_nowait(payload)
+                self.video_frames.put_nowait(item)
             except queue.Full:
-                pass
+                try:
+                    self.video_frames.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.video_frames.put_nowait(item)
+                except queue.Full:
+                    pass
 
     def _poll_video(self) -> None:
         if self.closing:
@@ -753,7 +779,7 @@ class LabApp(tk.Tk):
         frame_data = None
         while True:
             try:
-                frame_data = self.video_out.get_nowait()
+                frame_data = self.video_frames.get_nowait()
             except queue.Empty:
                 break
         if frame_data is not None and Image is not None and ImageTk is not None:
@@ -782,24 +808,6 @@ class LabApp(tk.Tk):
         self.telemetry_job = None
         self.video_job = None
         self.disconnect()
-        self.video_stop.set()
-        try:
-            self.video_in.put_nowait(None)
-        except queue.Full:
-            pass
-        self.video_decoder.join(timeout=2.0)
-        if self.video_decoder.is_alive():
-            self.video_decoder.terminate()
-            self.video_decoder.join(timeout=1.0)
-        for process_queue in (
-            self.video_in,
-            self.video_out,
-        ):
-            try:
-                process_queue.close()
-                process_queue.join_thread()
-            except Exception:
-                pass
         self.destroy()
 
 
@@ -818,5 +826,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    mp.freeze_support()
     raise SystemExit(main())

@@ -157,7 +157,7 @@ def main() -> int:
             print(
                 "GUI_BRIDGE_STARTED",
                 f"workers={app.bridge.worker_pids}",
-                f"video={app.video_decoder.pid}",
+                f"video_reader_alive={bool(app.video_reader and app.video_reader.is_alive())}",
                 flush=True,
             )
             app.after(3000, press_forward)

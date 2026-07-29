@@ -48,6 +48,33 @@ ep_robot.close()
 Labへの遷移、DSP upload、実行、停止、退出は公式Host SDKに存在しないため、
 `robomaster_lab_sdk.gui`側の管理機能として扱います。通常の機体操作APIとは分離します。
 
+`robomaster_s1_lab_app.py`のtelemetry表示は、LAB-SDK内部のraw packet callbackを直接使いません。
+公式Host SDKと同じ次の購読APIを`freq=50`で使用します。
+
+```python
+ep_robot.chassis.sub_position(cs=1, freq=50, callback=on_position)
+ep_robot.chassis.sub_velocity(freq=50, callback=on_velocity)
+ep_robot.chassis.sub_attitude(freq=50, callback=on_attitude)
+ep_robot.gimbal.sub_angle(freq=50, callback=on_gimbal_angle)
+```
+
+映像もAPPから内部H.264 eventを直接購読せず、公式Camera APIを使用します。
+
+```python
+ep_robot.camera.start_video_stream(display=False, resolution="720p")
+frame = ep_robot.camera.read_video_frame(timeout=0.2, strategy="newest")
+# OpenCV/NumPy imageが必要な場合:
+image = ep_robot.camera.read_cv2_image(timeout=0.2, strategy="newest")
+ep_robot.camera.stop_video_stream()
+```
+
+raw H.264受信とPyAV decodeはLAB-SDKのCamera実装内部に隠蔽されます。
+GUI表示はNumPyを必須にしない`read_video_frame()`を使用します。
+映像開始・停止は公式`ProtoStreamCtrl`と同じ`0x3f/0xd2` sequenceを使用します。
+Windows App sessionでは映像が制御UDPへ多重化されるため、受信側は映像channelのみを
+選別し、readableなUDP datagramを一括してdrainします。完成画像queueは最新1枚だけを
+保持し、GUI描画遅延を蓄積しません。
+
 ## 対応状態
 
 - **対応**: 公式と同じmethod名・引数で呼び出せ、実機Lab APIまたはS1 Wi-Fi機能へ変換します。
@@ -92,7 +119,7 @@ Labへの遷移、DSP upload、実行、停止、退出は公式Host SDKに存�
 | `set_pwm_value(pwm1=None, ..., pwm6=None)` | PWM出力率 | 指定portごとに`chassis_ctrl.set_pwm_value()` |
 | `set_pwm_freq(pwm1=None, ..., pwm6=None)` | PWM周波数 | 未対応 |
 | `move(x=0, y=0, z=0, xy_speed=0.5, z_speed=30)` | 相対距離m・相対角度degのAction | Labの距離・角度commandへ変換、部分対応 |
-| `sub_position(cs=0, freq=5, callback=None, ...)` | `(x,y,z)` callback | 実測x、y、yaw、部分対応 |
+| `sub_position(cs=0, freq=5, callback=None, ...)` | `(x,y,z)` callback | 実測x、y、Z軸回転位置を返す |
 | `sub_velocity(freq=5, callback=None, ...)` | 速度callback | 実測位置差分からvx、vyを計算、部分対応 |
 | `sub_attitude(freq=5, callback=None, ...)` | `(yaw,pitch,roll)` callback | yawのみ実測、未取得軸は`None` |
 | `sub_status(...)` | chassis状態 | 未対応 |
@@ -146,7 +173,7 @@ ep_robot.gimbal.drive_speed(pitch_speed=0.0, yaw_speed=0.0)
 |---|---|---|
 | `start_video_stream(display=True, resolution="720p")` | H.264映像開始 | 対応 |
 | `stop_video_stream()` | 映像停止 | 対応 |
-| `read_video_frame(...)` / `read_cv2_image(...)` | Decode画像取得 | Decoder dependency導入時に対応 |
+| `read_video_frame(...)` / `read_cv2_image(...)` | Decode画像取得 | PyAV decoderで対応 |
 | `start_audio_stream()` / `stop_audio_stream()` | Audio stream制御 | 対応 |
 | `read_audio_frame(timeout=1)` | PCM audio取得 | 対応 |
 | `record_audio(save_file="output.wav", seconds=5, sample_rate=48000)` | WAV録音 | 対応 |

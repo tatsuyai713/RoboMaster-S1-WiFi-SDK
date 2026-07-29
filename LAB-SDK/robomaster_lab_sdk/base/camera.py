@@ -22,6 +22,7 @@ class Camera:
         self._video_frames: queue.Queue[bytes] = queue.Queue(maxsize=120)
         self._audio_frames: queue.Queue[bytes] = queue.Queue(maxsize=32)
         self._audio_decoder = OpusDecoder()
+        self._video_streaming = False
         self._audio_streaming = False
         self._robot.on("video", self._push_video)
         self._robot.on("audio_rx", self._push_audio)
@@ -62,14 +63,46 @@ class Camera:
 
     def start_video_stream(self, display: bool = True, resolution: str = "720p") -> bool:
         self.set_resolution(resolution)
+        resolution_id = self._resolution_id(resolution)
+        self._send_stream_control(ctrl=1, state=1, resolution=resolution_id)
+        self._send_stream_control(ctrl=2, state=1, resolution=resolution_id)
+        self._video_streaming = True
         if self._liveview is not None:
             return self._liveview.start_video_stream(display=display)
         return True
 
     def stop_video_stream(self) -> bool:
+        self._send_stream_control(ctrl=2, state=0, resolution=0)
+        self._video_streaming = False
+        if not self._audio_streaming:
+            self._send_stream_control(ctrl=1, state=0, resolution=0)
         if self._liveview is not None:
             return self._liveview.stop_video_stream()
         return True
+
+    @staticmethod
+    def _resolution_id(resolution: str) -> int:
+        value = str(resolution).lower()
+        if value in {"360", "360p"}:
+            return 1
+        if value in {"540", "540p"}:
+            return 2
+        return 0
+
+    def _send_stream_control(self, ctrl: int, state: int, resolution: int) -> None:
+        payload = bytes((
+            int(ctrl) & 0xFF,
+            int(state) & 0x0F,
+            int(resolution) & 0xFF,
+        ))
+        self._robot.send_duss(
+            0x02,
+            0x01,
+            0x40,
+            0x3F,
+            0xD2,
+            payload,
+        )
 
     def read_video_frame(self, timeout: float = 3, strategy: str = "pipeline") -> bytes | None:
         return self._read_queue(self._video_frames, timeout, strategy)

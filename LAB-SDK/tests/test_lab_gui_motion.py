@@ -23,11 +23,10 @@ class _Robot:
     def __init__(self) -> None:
         self.chassis = _Component()
         self.gimbal = _Component()
-        self.connected = True
+        self.is_initialized = True
         self.exit_lab_count = 0
         self.start_lab_program_count = 0
         self.stop_lab_bridge_count = 0
-        self.config = SimpleNamespace(control_period_sec=0.02)
 
     def exit_lab(self) -> None:
         self.exit_lab_count += 1
@@ -47,7 +46,6 @@ class LabGuiMotionTests(unittest.TestCase):
         app.current_action_group = None
         app.log = lambda _message: None
         app.yaw_var = SimpleNamespace(get=lambda: 0.5)
-        app.robot.config.max_chassis_yaw_speed = 120.0
         app.scheduled = []
         app.cancelled = []
         app.after = lambda delay, callback: app.scheduled.append((delay, callback)) or "job"

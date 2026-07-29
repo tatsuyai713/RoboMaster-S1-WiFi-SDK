@@ -79,7 +79,9 @@ def looks_like_video_fragment(payload: bytes) -> bool:
         return False
     if payload[0] & 0x80 == 0:
         return False
-    return payload[2:4] != b"\x00\x00" and payload[20:24] != b"\x55\x00\x00\x00"
+    if payload[2:4] == b"\x00\x00":
+        return False
+    return payload[6] == 0x02
 
 
 @dataclass(frozen=True)

@@ -1,9 +1,39 @@
 from __future__ import annotations
 
 import inspect
+import queue
 import unittest
 
 from robomaster import armor, battery, blaster, camera, chassis, gimbal, led, robot, sensor, vision
+from robomaster_lab_sdk.camera import Camera as LabCamera
+from robomaster_lab_sdk.camera import _H264Decoder
+from robomaster_lab_sdk.base.camera import Camera as BaseCamera
+from robomaster_lab_sdk.base import protocol as base_protocol
+
+
+class _VideoFrame:
+    def to_ndarray(self, format):  # noqa: A002, ANN001
+        return ("decoded", format)
+
+
+class _Settings:
+    def __init__(self) -> None:
+        self.actions = []
+
+    def send_named_action(self, action) -> None:  # noqa: ANN001
+        self.actions.append(action)
+
+
+class _CameraRobot:
+    def __init__(self) -> None:
+        self.settings = _Settings()
+        self.duss = []
+
+    def on(self, _event, _callback) -> None:  # noqa: ANN001
+        return None
+
+    def send_duss(self, *args) -> None:  # noqa: ANN002
+        self.duss.append(args)
 
 
 class OfficialApiContractTests(unittest.TestCase):
@@ -30,6 +60,7 @@ class OfficialApiContractTests(unittest.TestCase):
             led.Led: {"set_led", "set_gimbal_led"},
             camera.EPCamera: {
                 "start_video_stream", "stop_video_stream",
+                "read_video_frame", "read_cv2_image",
                 "start_audio_stream", "stop_audio_stream", "read_audio_frame",
                 "record_audio", "take_photo",
             },
@@ -141,6 +172,67 @@ class OfficialApiContractTests(unittest.TestCase):
             util,
             version,
             vision,
+        )
+
+    def test_camera_read_cv2_image_uses_decoded_frame_queue(self) -> None:
+        camera_object = object.__new__(LabCamera)
+        camera_object._decoded_frames = queue.Queue(maxsize=4)
+        camera_object._decoded_frames.put_nowait(_VideoFrame())
+
+        self.assertEqual(
+            camera_object.read_cv2_image(timeout=0.0, strategy="newest"),
+            ("decoded", "bgr24"),
+        )
+
+    def test_h264_decoder_waits_for_sps_and_pps(self) -> None:
+        self.assertIsNone(
+            _H264Decoder._find_parameter_set_start(
+                b"\x00\x00\x00\x01\x65\x01\x02"
+            )
+        )
+        stream = (
+            b"discard"
+            b"\x00\x00\x00\x01\x67\x64\x00\x1f"
+            b"\x00\x00\x00\x01\x68\xee\x3c\x80"
+            b"\x00\x00\x00\x01\x65\x88"
+        )
+        self.assertEqual(_H264Decoder._find_parameter_set_start(stream), 7)
+
+    def test_camera_uses_official_stream_control_sequence(self) -> None:
+        fake_robot = _CameraRobot()
+        camera_object = BaseCamera(fake_robot)
+
+        self.assertTrue(
+            camera_object.start_video_stream(display=False, resolution="720p")
+        )
+        self.assertEqual(
+            fake_robot.duss,
+            [
+                (0x02, 0x01, 0x40, 0x3F, 0xD2, b"\x01\x01\x00"),
+                (0x02, 0x01, 0x40, 0x3F, 0xD2, b"\x02\x01\x00"),
+            ],
+        )
+
+        self.assertTrue(camera_object.stop_video_stream())
+        self.assertEqual(
+            fake_robot.duss[-2:],
+            [
+                (0x02, 0x01, 0x40, 0x3F, 0xD2, b"\x02\x00\x00"),
+                (0x02, 0x01, 0x40, 0x3F, 0xD2, b"\x01\x00\x00"),
+            ],
+        )
+
+    def test_video_fragment_filter_accepts_only_video_channel(self) -> None:
+        video = bytearray(40)
+        video[0] = 0xC0
+        video[2:4] = b"\x6f\x73"
+        video[6] = 0x02
+        non_video = bytearray(video)
+        non_video[6] = 0x03
+
+        self.assertTrue(base_protocol.looks_like_video_fragment(bytes(video)))
+        self.assertFalse(
+            base_protocol.looks_like_video_fragment(bytes(non_video))
         )
 
 

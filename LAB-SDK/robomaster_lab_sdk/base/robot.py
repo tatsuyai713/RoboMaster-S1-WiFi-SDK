@@ -608,11 +608,21 @@ class Robot:
         interval = 1.0 / self.control_hz
         next_control = time.monotonic()
         while not self._stop.is_set():
+            received = 0
             if self.sock is not None:
                 readable, _, _ = select.select([self.sock], [], [], 0.001)
                 for ready in readable:
-                    data, _addr = ready.recvfrom(65535)
-                    self._handle_rx(data)
+                    while received < 256:
+                        try:
+                            data, _addr = ready.recvfrom(65535)
+                        except BlockingIOError:
+                            break
+                        except OSError as exc:
+                            if self._is_would_block(exc):
+                                break
+                            raise
+                        self._handle_rx(data)
+                        received += 1
             now = time.monotonic()
             if self._connected and now >= next_control:
                 with self._mode_lock:
@@ -627,7 +637,8 @@ class Robot:
                 with self._mode_lock:
                     self._send_mode_keepalive()
                 self._next_mode_keepalive = now + 1.0
-            time.sleep(0.001)
+            if received == 0:
+                time.sleep(0.0005)
 
     def _send_mode_keepalive(self) -> None:
         if self.sock is None:
