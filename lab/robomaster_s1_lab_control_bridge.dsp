@@ -5,7 +5,6 @@ TELEMETRY_SAMPLE_PERIOD_SEC = 0.1
 MAX_CHASSIS_SPEED = 1.0
 MAX_CHASSIS_YAW_SPEED = 120.0
 MAX_GIMBAL_SPEED = 120.0
-LED_GUN_OFF_TIME = 0.0
 
 
 def root_me(module):
@@ -20,11 +19,11 @@ def mark_failure(time_module=None):
 
 def stop_motion():
     try:
-        chassis_ctrl.move_with_speed(0, 0, 0)
+        chassis_ctrl.stop()
     except Exception:
         pass
     try:
-        gimbal_ctrl.rotate_with_speed(0, 0)
+        gimbal_ctrl.stop()
     except Exception:
         pass
 
@@ -75,13 +74,9 @@ def rm_value(name, default=None):
 
 def direction_value(name):
     values = {
-        "forward": "chassis_forward",
-        "backward": "chassis_backward",
-        "left": "chassis_left",
-        "right": "chassis_right",
-        "clockwise": "chassis_clockwise",
-        "anticlockwise": "chassis_anticlockwise",
-        "counter_clockwise": "chassis_anticlockwise",
+        "clockwise": "clockwise",
+        "anticlockwise": "anticlockwise",
+        "counter_clockwise": "anticlockwise",
         "yaw_left": "gimbal_left",
         "yaw_right": "gimbal_right",
         "pitch_up": "gimbal_up",
@@ -91,6 +86,103 @@ def direction_value(name):
     }
     key = str(name).lower()
     return rm_value(values.get(key, key), name)
+
+
+def chassis_degree_value(value):
+    values = {
+        "forward": 0,
+        "right": 90,
+        "backward": 180,
+        "left": -90,
+    }
+    key = str(value).lower()
+    if key in values:
+        return values[key]
+    try:
+        return float(value)
+    except Exception:
+        return 0
+
+
+def vision_detection_value(name):
+    values = {
+        "marker": "vision_detection_marker",
+        "pose": "vision_detection_pose",
+        "people": "vision_detection_people",
+        "person": "vision_detection_people",
+        "car": "vision_detection_car",
+        "robot": "vision_detection_car",
+        "line": "vision_detection_line",
+    }
+    key = str(name).lower()
+    return rm_value(values.get(key, key), name)
+
+
+def vision_color_value(kind, color):
+    key = str(color).lower()
+    prefix = "marker_detection_color_" if kind == "marker" else "line_follow_color_"
+    return rm_value(prefix + key, color)
+
+
+def marker_value(marker):
+    key = str(marker).lower()
+    values = {
+        "target": "marker_trans_target",
+        "red_heart": "marker_trans_red_heart",
+        "dice": "marker_trans_dice",
+    }
+    if key in values:
+        return rm_value(values[key], marker)
+    if len(key) == 1 and key.isdigit():
+        numbers = (
+            "zero",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+        )
+        return rm_value("marker_number_" + numbers[int(key)], marker)
+    if len(key) == 1 and key.isalpha():
+        return rm_value("marker_letter_" + key.upper(), marker)
+    return rm_value(key, marker)
+
+
+def pwm_value(index):
+    try:
+        number_value = int(index)
+    except Exception:
+        number_value = 0
+    if number_value == 0:
+        return rm_value("pwm_all", number_value)
+    return rm_value("pwm" + str(number_value), number_value)
+
+
+def media_sound_value(value):
+    if not isinstance(value, str):
+        return value
+    key = value
+    if not key.startswith("media_"):
+        key = "media_sound_" + key.lower()
+    return rm_value(key, value)
+
+
+def exposure_value(value):
+    key = str(value).lower()
+    if not key.startswith("exposure_value_"):
+        key = "exposure_value_" + key
+    return rm_value(key, value)
+
+
+def sound_detection_value(value):
+    key = str(value).lower()
+    if not key.startswith("sound_detection_"):
+        key = "sound_detection_" + key
+    return rm_value(key, value)
 
 
 def led_comp_value(comp):
@@ -243,6 +335,16 @@ def apply_generic_call(command):
     params = generic_params(command)
 
     if module == "chassis":
+        if method == "set_pwm_value":
+            return safe_call(
+                chassis_ctrl.set_pwm_value,
+                pwm_value(params.get("pwm", 0)),
+                number(params, "value", 0),
+            )
+        if method == "enable_stick_overlay":
+            return safe_call(chassis_ctrl.enable_stick_overlay)
+        if method == "disable_stick_overlay":
+            return safe_call(chassis_ctrl.disable_stick_overlay)
         if method == "set_wheel_speed":
             return safe_call(
                 chassis_ctrl.set_wheel_speed,
@@ -258,15 +360,14 @@ def apply_generic_call(command):
         if method == "set_follow_gimbal_offset":
             return safe_call(chassis_ctrl.set_follow_gimbal_offset, number(params, "offset", 0))
         if method == "move_with_time":
-            return safe_call(chassis_ctrl.move_with_time, direction_value(params.get("direction", "forward")), number(params, "time", 0))
+            return safe_call(chassis_ctrl.move_with_time, chassis_degree_value(params.get("degree", params.get("direction", 0))), number(params, "time", 0))
         if method == "move_with_distance":
-            return safe_call(chassis_ctrl.move_with_distance, direction_value(params.get("direction", "forward")), number(params, "distance", 0))
+            return safe_call(chassis_ctrl.move_with_distance, chassis_degree_value(params.get("degree", params.get("direction", 0))), number(params, "distance", 0))
         if method == "move_degree_with_speed":
             return safe_call(
                 chassis_ctrl.move_degree_with_speed,
-                direction_value(params.get("direction", "forward")),
-                number(params, "degree", 0),
                 number(params, "speed", 0),
+                chassis_degree_value(params.get("degree", params.get("direction", 0))),
             )
         if method == "rotate":
             return safe_call(chassis_ctrl.rotate, direction_value(params.get("direction", "clockwise")))
@@ -275,11 +376,23 @@ def apply_generic_call(command):
         if method == "rotate_with_degree":
             return safe_call(chassis_ctrl.rotate_with_degree, direction_value(params.get("direction", "clockwise")), number(params, "degree", 0))
         if method == "rotate_with_speed":
-            return safe_call(chassis_ctrl.rotate_with_speed, direction_value(params.get("direction", "clockwise")), number(params, "speed", 0))
+            speed_ok = safe_call(chassis_ctrl.set_rotate_speed, number(params, "speed", 0))
+            rotate_ok = safe_call(chassis_ctrl.rotate, direction_value(params.get("direction", "clockwise")))
+            return speed_ok and rotate_ok
+        if method == "move_and_rotate":
+            return safe_call(
+                chassis_ctrl.move_and_rotate,
+                chassis_degree_value(params.get("degree", 0)),
+                direction_value(params.get("direction", "clockwise")),
+            )
         if method == "stop":
-            return safe_call(chassis_ctrl.move_with_speed, 0, 0, 0)
+            return safe_call(chassis_ctrl.stop)
 
     if module == "gimbal":
+        if method == "enable_stick_overlay":
+            return safe_call(gimbal_ctrl.enable_stick_overlay)
+        if method == "disable_stick_overlay":
+            return safe_call(gimbal_ctrl.disable_stick_overlay)
         if method == "set_rotate_speed":
             return safe_call(gimbal_ctrl.set_rotate_speed, number(params, "speed", 0))
         if method == "set_follow_chassis_offset":
@@ -287,7 +400,7 @@ def apply_generic_call(command):
         if method == "recenter":
             return safe_call(gimbal_ctrl.recenter)
         if method == "stop":
-            return safe_call(gimbal_ctrl.rotate_with_speed, 0, 0)
+            return safe_call(gimbal_ctrl.stop)
         if method == "suspend":
             return safe_call(gimbal_ctrl.suspend)
         if method == "resume":
@@ -313,32 +426,39 @@ def apply_generic_call(command):
         if method == "set_single_led":
             return safe_call(led_ctrl.set_single_led, comp, params.get("led_list", []), effect)
 
+    if module == "blaster" and method == "set_led":
+        brightness = int(number(params, "brightness", 255))
+        effect_name = str(params.get("effect", "on")).lower()
+        if brightness <= 0 or effect_name == "off":
+            return safe_call(led_ctrl.gun_led_off)
+        return safe_call(led_ctrl.gun_led_on)
+
     if module == "armor" and method == "set_hit_sensitivity":
         return controller_call("armor_ctrl", "set_hit_sensitivity", int(number(params, "sensitivity", 5)))
 
     if module == "sensor":
         if method == "enable_measure":
-            return controller_call("ir_distance_sensor_ctrl", "enable_measure")
+            return controller_call("ir_distance_sensor_ctrl", "enable_measure", int(number(params, "sensor_id", 1)))
         if method == "disable_measure":
-            return controller_call("ir_distance_sensor_ctrl", "disable_measure")
+            return controller_call("ir_distance_sensor_ctrl", "disable_measure", int(number(params, "sensor_id", 1)))
 
     if module == "vision":
         if method == "enable_detection":
-            return controller_call("vision_ctrl", "enable_detection", params.get("name", params.get("type", "marker")))
+            return controller_call("vision_ctrl", "enable_detection", vision_detection_value(params.get("name", params.get("type", "marker"))))
         if method == "disable_detection":
-            return controller_call("vision_ctrl", "disable_detection", params.get("name", params.get("type", "marker")))
+            return controller_call("vision_ctrl", "disable_detection", vision_detection_value(params.get("name", params.get("type", "marker"))))
         if method == "set_marker_detection_distance":
             return controller_call("vision_ctrl", "set_marker_detection_distance", number(params, "distance", 0))
         if method == "marker_detection_color_set":
-            return controller_call("vision_ctrl", "marker_detection_color_set", params.get("color", "blue"))
+            return controller_call("vision_ctrl", "marker_detection_color_set", vision_color_value("marker", params.get("color", "blue")))
         if method == "line_follow_color_set":
-            return controller_call("vision_ctrl", "line_follow_color_set", params.get("color", "blue"))
+            return controller_call("vision_ctrl", "line_follow_color_set", vision_color_value("line", params.get("color", "blue")))
         if method == "detect_marker_and_aim":
-            return controller_call("vision_ctrl", "detect_marker_and_aim", params.get("color", "blue"))
+            return controller_call("vision_ctrl", "detect_marker_and_aim", marker_value(params.get("marker", "target")))
 
     if module == "media":
         if method == "play_sound":
-            return controller_call("media_ctrl", "play_sound", params.get("sound_id", params.get("sound", 0)))
+            return controller_call("media_ctrl", "play_sound", media_sound_value(params.get("sound_id", params.get("sound", 0))))
         if method == "capture":
             return controller_call("media_ctrl", "capture")
         if method == "zoom_value_update":
@@ -346,35 +466,24 @@ def apply_generic_call(command):
         if method == "record":
             return controller_call("media_ctrl", "record", params.get("enable", True))
         if method == "enable_sound_recognition":
-            return controller_call("media_ctrl", "enable_sound_recognition")
+            return controller_call("media_ctrl", "enable_sound_recognition", sound_detection_value(params.get("name", "applause")))
         if method == "disable_sound_recognition":
-            return controller_call("media_ctrl", "disable_sound_recognition")
+            return controller_call("media_ctrl", "disable_sound_recognition", sound_detection_value(params.get("name", "applause")))
         if method == "exposure_value_update":
-            return controller_call("media_ctrl", "exposure_value_update", number(params, "value", 0))
+            return controller_call("media_ctrl", "exposure_value_update", exposure_value(params.get("value", "medium")))
 
     return False
 
 
 def apply_fire(command, time_module):
-    global LED_GUN_OFF_TIME
     if not command.get("fire", False):
         return
     gun_type = str(command.get("gun_type", command.get("fire_type", "physical"))).lower()
     if gun_type in ("ir", "infrared", "led"):
-        safe_call(led_ctrl.gun_led_on)
-        LED_GUN_OFF_TIME = time_module.time() + 0.08
+        controller_call("ir_blaster_ctrl", "fire_once")
     else:
-        if not safe_call(gun_ctrl.fire_once):
-            safe_call(gun_ctrl.fire_continuous)
-        safe_call(gun_ctrl.stop)
+        safe_call(gun_ctrl.fire_once)
     command["fire"] = False
-
-
-def service_fire_events(time_module):
-    global LED_GUN_OFF_TIME
-    if LED_GUN_OFF_TIME and time_module.time() >= LED_GUN_OFF_TIME:
-        safe_call(led_ctrl.gun_led_off)
-        LED_GUN_OFF_TIME = 0.0
 
 
 def apply_chassis_motion(command):
@@ -408,7 +517,6 @@ def apply_command(command, time_module):
     )
     apply_led(command)
     apply_fire(command, time_module)
-    service_fire_events(time_module)
     generic_handled = False
     if "module" in command and "method" in command:
         generic_handled = apply_generic_call(command)
@@ -581,7 +689,6 @@ def send_telemetry(state, tx, time_module, select_module):
         wait_time = next_send_time - time_module.time()
         if wait_time > 0:
             select_module.select([], [], [], wait_time)
-        service_fire_events(time_module)
         telemetry_values = read_telemetry_values(state)
         sequence = state["sequence"]
         telemetry_text = build_telemetry_text(

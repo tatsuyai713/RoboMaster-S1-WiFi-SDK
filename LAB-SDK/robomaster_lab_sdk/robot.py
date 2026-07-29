@@ -182,7 +182,7 @@ class Robot:
 
     def reset(self) -> bool:
         self.chassis.stop()
-        self.gimbal.stop()
+        self.gimbal.drive_speed(pitch_speed=0.0, yaw_speed=0.0)
         return self.set_robot_mode("free")
 
     def reset_robot_mode(self) -> bool:

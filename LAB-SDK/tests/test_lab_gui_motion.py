@@ -46,6 +46,8 @@ class LabGuiMotionTests(unittest.TestCase):
         app.bridge = object()
         app.current_action_group = None
         app.log = lambda _message: None
+        app.yaw_var = SimpleNamespace(get=lambda: 0.5)
+        app.robot.config.max_chassis_yaw_speed = 120.0
         app.scheduled = []
         app.cancelled = []
         app.after = lambda delay, callback: app.scheduled.append((delay, callback)) or "job"
@@ -103,6 +105,26 @@ class LabGuiMotionTests(unittest.TestCase):
         )
         self.assertEqual(app.robot.gimbal.stop_count, 0)
         self.assertEqual(app.robot.chassis.stop_count, 0)
+
+    def test_turn_uses_official_drive_speed_with_same_press_release_behavior(self) -> None:
+        app = self.make_app()
+
+        app.begin_command(
+            "chassis_turn",
+            lambda: app.turn_chassis(-60.0),
+        )
+        app._end_current_command()
+
+        self.assertEqual(
+            app.robot.chassis.commands,
+            [
+                {"x": 0.0, "y": 0.0, "z": -60.0},
+                {"x": 0.0, "y": 0.0, "z": 0.0},
+            ],
+        )
+        self.assertEqual(app.robot.chassis.stop_count, 0)
+        self.assertEqual(app.robot.gimbal.stop_count, 0)
+        self.assertIsNone(app.current_action_group)
 
     def test_exit_lab_does_not_stop_host_bridge(self) -> None:
         app = self.make_app()

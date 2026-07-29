@@ -8,7 +8,7 @@ class Battery:
         self._robot = robot
         self._callback = None
 
-    def get_battery(self) -> int | None:
+    def _get_battery(self) -> int | None:
         return self._robot.base.get_battery()
 
     def sub_battery_info(self, freq: int = 5, callback=None, *args, **kw) -> bool:  # noqa: ANN001
@@ -22,7 +22,7 @@ class Battery:
             elif isinstance(value, dict):
                 battery = value.get("battery_percent") or value.get("battery")
             if battery is None:
-                battery = self.get_battery()
+                battery = self._get_battery()
             if battery is not None:
                 # The official callback is (adc_mV, temperature_dC,
                 # current_mA, percent).  Stock S1 Lab exposes percent only.

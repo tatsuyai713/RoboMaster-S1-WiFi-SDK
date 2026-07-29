@@ -5,6 +5,9 @@ RoboMaster S1の機体内Lab PythonとPCをSocketで接続し、DJI公式
 公開APIは`robomaster.robot.Robot`と公式component構成に合わせ、Lab固有のupload・起動機能は
 `robomaster_lab_sdk`へ分離しています。
 
+公式Host APIのシグネチャ、用途、対応状況、実機Lab APIへの変換先は
+[`OFFICIAL_API_REFERENCE.md`](OFFICIAL_API_REFERENCE.md)にまとめています。
+
 > [!IMPORTANT]
 > DJI公式SDKではありません。公開APIのmodule名、class名、定数、method signature、callback形式を公式SDKへ合わせていますが、
 > stock S1に存在しないEP/Tello hardwareや、S1 Labから結果を取得できない機能は動作しません。
@@ -347,6 +350,29 @@ chassisとgimbalのcommandは別packetとして送信されるため、
 一方のcommandで他方の古い速度を再実行しません。
 GUIの描画loopやtimerから同じ速度commandを繰り返す方式ではありません。
 
+TURN L/RのHost側は公式RoboMaster SDKの`chassis.drive_speed(x, y, z)`を使います。
+実機bridgeがこれを公式Lab APIの`chassis_ctrl.move_with_speed(speed_x, speed_y, speed_rotation)`へ
+変換します。GUI上の挙動は前後左右と同じで、押下時に`z`を設定し、button解放時に
+`drive_speed(0, 0, 0)`を1回実行します。
+
+### 公式Lab API呼び出し監査
+
+実機bridgeのcontroller呼び出しはDJI Programming GuideとS1 Python command listの関数名・引数順へ
+合わせています。
+
+- chassis連続速度: `move_with_speed(speed_x, speed_y, speed_rotation)`
+- chassis旋回互換helper: `set_rotate_speed(speed)`の後に`rotate(direction)`を実行
+- chassis停止: `chassis_ctrl.stop()`
+- gimbal連続速度: `rotate_with_speed(yaw_speed, pitch_speed)`
+- gimbal停止: `gimbal_ctrl.stop()`
+- 距離・時間移動: 第1引数へ進行角度を渡す
+- 角度指定速度移動: `move_degree_with_speed(speed, degree)`
+- physical/IR発射: `gun_ctrl.fire_once()` / `ir_blaster_ctrl.fire_once()`
+- 距離センサー: `enable_measure(sensor_id)` / `disable_measure(sensor_id)`
+- Vision、sound recognition、exposure、LED、PWM: Hostの名前を対応する`rm_define.*`へ変換して実行
+
+公式Lab APIに存在しないcontroller関数をネットワークcommandから直接呼びません。
+
 ### bufferと順序
 
 すべてのLab API commandは1回の呼び出しを1回の順序付きUDP datagramとして扱います。
@@ -431,7 +457,7 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 | chassis IMU/ESC/status/mode購読 | 未対応 | 取得元がないため`UnsupportedError` |
 | gimbal速度/停止/recenter/move/moveto | 対応/部分対応 | Lab gimbal commandへmapping |
 | gimbal角度購読 | 実測部分対応 | pitch/yaw実測値、ground角は`None` |
-| blaster | 対応/部分対応 | IRはgun LED pulse、waterはphysical GUN |
+| blaster | 対応/部分対応 | IRは`ir_blaster_ctrl.fire_once()`、waterは`gun_ctrl.fire_once()` |
 | LED | 対応/部分対応 | top/bottom component、effect、single LED |
 | camera video/audio | 対応/部分対応 | 独立基礎Wi-Fi pathのH.264、Opus、48 kHz mono PCM、WAV録音 |
 | battery/armor event | 部分対応 | 基礎Wi-Fi telemetry/eventを利用 |
@@ -473,7 +499,8 @@ Lab管理、DSP選択、GUI helper、bridge直接操作は`robomaster_lab_sdk.gu
 | `gimbal.drive_speed()` | `gimbal_ctrl.rotate_with_speed()`。1回設定し、次の速度指令まで維持 |
 | `gimbal.recenter()` | `gimbal_ctrl.recenter()` |
 | `gimbal.move()` / `moveto()` | `rotate_with_degree()` / `angle_ctrl()` |
-| `blaster.fire()` | `gun_ctrl.fire_once()`または`led_ctrl.gun_led_on/off()` |
+| `blaster.fire()` | `gun_ctrl.fire_once()`または`ir_blaster_ctrl.fire_once()` |
+| `blaster.set_led()` | `led_ctrl.gun_led_on()` / `led_ctrl.gun_led_off()` |
 | `led.set_led()` | `set_bottom_led()` / `set_top_led()` / `turn_off()` |
 | `led.set_gimbal_led()` | color設定 + `set_single_led()` |
 | `armor.set_hit_sensitivity()` | `armor_ctrl.set_hit_sensitivity()` |

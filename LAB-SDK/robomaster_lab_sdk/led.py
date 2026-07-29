@@ -34,13 +34,7 @@ class LED:
         effect: str = "on",
     ) -> bool:
         accepted = self.set_led(comp, r, g, b, "on")
-        return self.set_single_led(comp, led_list, effect) and accepted
+        return self._set_single_led(comp, led_list, effect) and accepted
 
-    def turn_off(self, comp: str = "all") -> bool:
-        return self._robot.bridge.call("led", "turn_off", comp=comp)
-
-    def set_flash(self, comp: str = "all", freq: int = 1) -> bool:
-        return self._robot.bridge.call("led", "set_flash", comp=comp, freq=int(freq))
-
-    def set_single_led(self, comp: str = "all", led_list=None, effect: str = "on") -> bool:  # noqa: ANN001
+    def _set_single_led(self, comp: str = "all", led_list=None, effect: str = "on") -> bool:  # noqa: ANN001
         return self._robot.bridge.call("led", "set_single_led", comp=comp, led_list=list(led_list or []), effect=effect)

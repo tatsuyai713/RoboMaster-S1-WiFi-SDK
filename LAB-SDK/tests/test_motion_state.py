@@ -218,14 +218,22 @@ class MotionStateTests(unittest.TestCase):
         chassis = Chassis(robot)
 
         gimbal.drive_speed(pitch_speed=0, yaw_speed=60)
-        gimbal.stop()
+        gimbal.drive_speed(pitch_speed=0.0, yaw_speed=0.0)
         chassis.drive_wheels(100, 100, 100, 100)
 
         self.assertEqual(robot.command["gimbal_pitch"], 0.0)
         self.assertEqual(robot.command["gimbal_yaw"], 0.0)
-        self.assertIn(
+        self.assertNotIn(
             {"module": "gimbal", "method": "stop", "params": {}},
             robot.bridge.commands,
+        )
+        self.assertEqual(
+            robot.bridge.commands[-1],
+            {
+                "module": "chassis",
+                "method": "set_wheel_speed",
+                "params": {"w1": 100, "w2": 100, "w3": 100, "w4": 100},
+            },
         )
 
     def test_update_command_sends_only_supplied_chassis_component_once(self) -> None:

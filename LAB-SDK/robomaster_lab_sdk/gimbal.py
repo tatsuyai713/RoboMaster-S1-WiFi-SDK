@@ -40,15 +40,12 @@ class Gimbal:
             gimbal_yaw=float(yaw_speed) / self._robot.config.max_gimbal_speed,
         )
 
-    def rotate_with_speed(self, yaw_speed: float = 0.0, pitch_speed: float = 0.0) -> bool:
-        return self.drive_speed(pitch_speed=pitch_speed, yaw_speed=yaw_speed)
-
-    def stop(self) -> None:
+    def _stop(self) -> None:
         self._robot.update_command(gimbal_pitch=0.0, gimbal_yaw=0.0)
         self._robot.bridge.stop_gimbal()
 
     def recenter(self, pitch_speed: float = 60, yaw_speed: float = 60) -> ImmediateAction:
-        self.stop()
+        self._stop()
         return GimbalRecenterAction(
             pitch_speed=pitch_speed,
             yaw_speed=yaw_speed,
@@ -56,8 +53,8 @@ class Gimbal:
         )
 
     def move(self, pitch: float = 0, yaw: float = 0, pitch_speed: float = 30, yaw_speed: float = 30) -> ImmediateAction:
-        self.stop()
-        accepted = self.set_rotate_speed(max(abs(float(pitch_speed)), abs(float(yaw_speed))))
+        self._stop()
+        accepted = self._set_rotate_speed(max(abs(float(pitch_speed)), abs(float(yaw_speed))))
         if yaw:
             accepted = self._robot.bridge.call("gimbal", "rotate_with_degree", direction="yaw_right" if yaw > 0 else "yaw_left", degree=abs(float(yaw))) and accepted
         if pitch:
@@ -71,8 +68,8 @@ class Gimbal:
         )
 
     def moveto(self, pitch: float = 0, yaw: float = 0, pitch_speed: float = 30, yaw_speed: float = 30) -> ImmediateAction:
-        self.stop()
-        accepted = self.set_rotate_speed(max(abs(float(pitch_speed)), abs(float(yaw_speed))))
+        self._stop()
+        accepted = self._set_rotate_speed(max(abs(float(pitch_speed)), abs(float(yaw_speed))))
         accepted = self._robot.bridge.call("gimbal", "angle_ctrl", yaw=float(yaw), pitch=float(pitch)) and accepted
         return GimbalMoveAction(
             pitch=pitch,
@@ -82,11 +79,8 @@ class Gimbal:
             accepted=accepted,
         )
 
-    def set_rotate_speed(self, speed: float = 30) -> bool:
+    def _set_rotate_speed(self, speed: float = 30) -> bool:
         return self._robot.bridge.call("gimbal", "set_rotate_speed", speed=float(speed))
-
-    def set_follow_chassis_offset(self, offset: float = 0.0) -> bool:
-        return self._robot.bridge.call("gimbal", "set_follow_chassis_offset", offset=float(offset))
 
     def suspend(self) -> bool:
         return self._robot.bridge.call("gimbal", "suspend")
@@ -94,14 +88,6 @@ class Gimbal:
     def resume(self) -> bool:
         return self._robot.bridge.call("gimbal", "resume")
 
-    def yaw_ctrl(self, yaw: float = 0.0) -> bool:
-        return self._robot.bridge.call("gimbal", "yaw_ctrl", yaw=float(yaw))
-
-    def pitch_ctrl(self, pitch: float = 0.0) -> bool:
-        return self._robot.bridge.call("gimbal", "pitch_ctrl", pitch=float(pitch))
-
-    def angle_ctrl(self, yaw: float = 0.0, pitch: float = 0.0) -> bool:
-        return self._robot.bridge.call("gimbal", "angle_ctrl", yaw=float(yaw), pitch=float(pitch))
 
     def sub_angle(self, freq: int = 5, callback=None, *args, **kw) -> bool:  # noqa: ANN001
         if callback is None:

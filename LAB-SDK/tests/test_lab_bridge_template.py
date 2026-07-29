@@ -122,6 +122,40 @@ class LabBridgeTemplateTests(unittest.TestCase):
         self.assertNotIn("def decay_scale", self.source)
         self.assertIn("chassis_ctrl.move_with_speed", self.source)
         self.assertIn("gimbal_ctrl.rotate_with_speed", self.source)
+        self.assertIn('"clockwise": "clockwise"', self.source)
+        self.assertIn('"anticlockwise": "anticlockwise"', self.source)
+        self.assertIn("return safe_call(chassis_ctrl.stop)", self.source)
+        self.assertIn("return safe_call(gimbal_ctrl.stop)", self.source)
+        self.assertNotIn('"clockwise": "chassis_clockwise"', self.source)
+        self.assertNotIn("safe_call(chassis_ctrl.rotate_with_speed", self.source)
+        self.assertIn(
+            "speed_ok = safe_call(chassis_ctrl.set_rotate_speed",
+            self.source,
+        )
+        self.assertIn(
+            "rotate_ok = safe_call(chassis_ctrl.rotate",
+            self.source,
+        )
+
+    def test_generic_calls_use_official_lab_argument_shapes(self) -> None:
+        self.assertIn(
+            "chassis_ctrl.move_degree_with_speed,\n                number(params, \"speed\", 0),",
+            self.source,
+        )
+        self.assertIn(
+            'controller_call("ir_distance_sensor_ctrl", "enable_measure", int(number(params, "sensor_id", 1)))',
+            self.source,
+        )
+        self.assertIn(
+            'controller_call("ir_blaster_ctrl", "fire_once")',
+            self.source,
+        )
+        self.assertNotIn("LED_GUN_OFF_TIME", self.source)
+        self.assertNotIn("def service_fire_events", self.source)
+        self.assertIn("vision_detection_value(", self.source)
+        self.assertIn("vision_color_value(", self.source)
+        self.assertIn("sound_detection_value(", self.source)
+        self.assertIn("exposure_value(", self.source)
 
     def test_robot_receive_queue_is_bounded_per_drain_and_strictly_ordered(self) -> None:
         self.assertIn("while drain_count < 64:", self.source)

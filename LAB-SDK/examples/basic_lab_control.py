@@ -13,7 +13,7 @@ def main() -> None:
     s1_robot.chassis.stop()
     s1_robot.gimbal.drive_speed(yaw_speed=30, pitch_speed=0)
     time.sleep(1)
-    s1_robot.gimbal.stop()
+    s1_robot.gimbal.drive_speed(pitch_speed=0.0, yaw_speed=0.0)
     s1_robot.blaster.fire(fire_type=blaster.INFRARED_FIRE)
     s1_robot.close()
 

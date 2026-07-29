@@ -48,7 +48,7 @@ def main() -> int:
     finally:
         try:
             ep_robot.chassis.stop()
-            ep_robot.gimbal.stop()
+            ep_robot.gimbal.drive_speed(pitch_speed=0.0, yaw_speed=0.0)
             time.sleep(0.2)
         finally:
             ep_robot.close()

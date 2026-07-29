@@ -63,8 +63,8 @@ class Chassis:
     def move(self, x: float = 0, y: float = 0, z: float = 0, xy_speed: float = 0.5, z_speed: float = 30) -> ImmediateAction:
         self._robot.update_command(x=0.0, y=0.0, z=0.0)
         self._robot.bridge.stop_chassis()
-        accepted = self.set_trans_speed(xy_speed)
-        accepted = self.set_rotate_speed(z_speed) and accepted
+        accepted = self._set_trans_speed(xy_speed)
+        accepted = self._set_rotate_speed(z_speed) and accepted
         if x:
             accepted = self._robot.bridge.call("chassis", "move_with_distance", direction="forward" if x > 0 else "backward", distance=abs(float(x))) and accepted
         if y:
@@ -134,41 +134,11 @@ class Chassis:
     ) -> bool:
         unsupported("chassis.set_pwm_freq")
 
-    def set_trans_speed(self, speed: float = 0.5) -> bool:
+    def _set_trans_speed(self, speed: float = 0.5) -> bool:
         return self._robot.bridge.call("chassis", "set_trans_speed", speed=float(speed))
 
-    def set_rotate_speed(self, speed: float = 30) -> bool:
+    def _set_rotate_speed(self, speed: float = 30) -> bool:
         return self._robot.bridge.call("chassis", "set_rotate_speed", speed=float(speed))
-
-    def set_follow_gimbal_offset(self, offset: float = 0.0) -> bool:
-        return self._robot.bridge.call("chassis", "set_follow_gimbal_offset", offset=float(offset))
-
-    def move_with_time(self, direction: str = "forward", time: float = 1.0) -> ImmediateAction:
-        self.stop()
-        return ImmediateAction(accepted=self._robot.bridge.call("chassis", "move_with_time", direction=direction, time=float(time)))
-
-    def move_with_distance(self, direction: str = "forward", distance: float = 1.0) -> ImmediateAction:
-        self.stop()
-        return ImmediateAction(accepted=self._robot.bridge.call("chassis", "move_with_distance", direction=direction, distance=float(distance)))
-
-    def rotate_with_degree(self, direction: str = "clockwise", degree: float = 90.0) -> ImmediateAction:
-        self.stop()
-        return ImmediateAction(accepted=self._robot.bridge.call("chassis", "rotate_with_degree", direction=direction, degree=float(degree)))
-
-    def rotate_with_speed(self, direction: str = "clockwise", speed: float = 30.0) -> bool:
-        return self._robot.bridge.call("chassis", "rotate_with_speed", direction=direction, speed=float(speed))
-
-    def forward(self) -> None:
-        self.drive_speed(x=self._robot.config.max_chassis_speed)
-
-    def backward(self) -> None:
-        self.drive_speed(x=-self._robot.config.max_chassis_speed)
-
-    def left(self) -> None:
-        self.drive_speed(y=-self._robot.config.max_chassis_speed)
-
-    def right(self) -> None:
-        self.drive_speed(y=self._robot.config.max_chassis_speed)
 
     def sub_position(self, cs: int = 0, freq: int = 5, callback=None, *args, **kw) -> bool:  # noqa: ANN001
         if callback is None:

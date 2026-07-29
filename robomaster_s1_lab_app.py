@@ -82,7 +82,7 @@ class LabApp(tk.Tk):
         self.title("RoboMaster S1 Lab Bridge")
         self.geometry("1120x760")
         self.args = args
-        self.robot: lab_gui.Robot | None = None
+        self.robot: robot.Robot | None = None
         self.bridge: lab_gui.LabBridge | None = None
         self.telemetry_job: str | None = None
         self.video_job: str | None = None
@@ -275,8 +275,8 @@ class LabApp(tk.Tk):
         self._motion_button(panel, "Right", 5, 2, "chassis", lambda: self.drive_chassis(y=self.speed_var.get()))
         self._motion_button(panel, "Back", 6, 1, "chassis", lambda: self.drive_chassis(x=-self.speed_var.get()))
 
-        self._motion_button(panel, "Turn L", 7, 0, "chassis", lambda: self.drive_chassis(z=-self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
-        self._motion_button(panel, "Turn R", 7, 2, "chassis", lambda: self.drive_chassis(z=self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
+        self._motion_button(panel, "Turn L", 7, 0, "chassis_turn", lambda: self.turn_chassis(-self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
+        self._motion_button(panel, "Turn R", 7, 2, "chassis_turn", lambda: self.turn_chassis(self.yaw_var.get() * self.robot.config.max_chassis_yaw_speed))
 
         self._motion_button(panel, "Gimbal Up", 8, 1, "gimbal", lambda: self.drive_gimbal(pitch=self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
         self._motion_button(panel, "Gimbal Left", 9, 0, "gimbal", lambda: self.drive_gimbal(yaw=-self.gimbal_var.get() * self.robot.config.max_gimbal_speed))
@@ -484,7 +484,7 @@ class LabApp(tk.Tk):
 
     def _connect_worker(self, settings: dict) -> None:
         try:
-            lab_robot = lab_gui.Robot(**settings)
+            lab_robot = robot.Robot(**settings)
             lab_robot.on("video", self.on_h264)
             lab_robot.on("telemetry", self.queue_telemetry)
             lab_robot.base.on("odometry", self.queue_odometry)
@@ -495,7 +495,7 @@ class LabApp(tk.Tk):
             return
         self.after(0, lambda: self._connected(lab_robot))
 
-    def _connected(self, lab_robot: lab_gui.Robot) -> None:
+    def _connected(self, lab_robot: robot.Robot) -> None:
         self.connecting = False
         self.robot = lab_robot
         if lab_robot.robot_ip:
@@ -589,6 +589,8 @@ class LabApp(tk.Tk):
         self._clear_active_motion()
         if group == "chassis":
             self.drive_chassis()
+        elif group == "chassis_turn":
+            self.turn_chassis()
         elif group == "gimbal":
             self.drive_gimbal()
 
@@ -617,6 +619,20 @@ class LabApp(tk.Tk):
                 self.log("[gimbal] command rejected")
         except Exception as exc:
             self.log(f"[gimbal] {exc}")
+
+    def turn_chassis(self, speed_rotation: float = 0.0) -> None:
+        if self.robot is None or self.bridge is None:
+            return
+        try:
+            accepted = self.robot.chassis.drive_speed(
+                x=0.0,
+                y=0.0,
+                z=speed_rotation,
+            )
+            if not accepted:
+                self.log("[chassis-turn] command rejected")
+        except Exception as exc:
+            self.log(f"[chassis-turn] {exc}")
 
     def send_stop(self) -> None:
         if self.current_action_group == "chassis":
