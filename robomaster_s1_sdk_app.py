@@ -1390,7 +1390,7 @@ class UnifiedApp(tk.Tk):
                 pass
             self.audio_tx_clear_job = None
         self._queue_event_command("mic_start")
-        self.status_var.set("Mic start")
+        self.status_var.set("Mic recording")
 
     def release_mic(self) -> None:
         if self.worker is None:
@@ -1402,7 +1402,7 @@ class UnifiedApp(tk.Tk):
             except tk.TclError:
                 pass
         self.audio_tx_clear_job = self.after(250, lambda: self.audio_tx_level_var.set(0))
-        self.status_var.set("Mic stop")
+        self.status_var.set("Sending Mic recording")
 
     def request_audio_rx(self) -> None:
         if self.worker is None:

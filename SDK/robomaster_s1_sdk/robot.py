@@ -608,7 +608,8 @@ class Robot:
 
     def send_audio_block(self, audio: bytes, block_index: int) -> int:
         payload = (
-            (block_index & 0xFFFFFFFF).to_bytes(4, "little")
+            (block_index & 0xFFFF).to_bytes(2, "big")
+            + b"\x00\x00"
             + b"\x00"
             + len(audio).to_bytes(2, "little")
             + audio

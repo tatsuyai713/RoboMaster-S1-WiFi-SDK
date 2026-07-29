@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import hashlib
 import io
 import multiprocessing as mp
 import queue
@@ -89,17 +90,26 @@ VIDEO_OUTPUT_BUFFER_FRAMES = 64
 VIDEO_GUI_BUFFER_FRAMES = 64
 TX_BUFFER_PACKETS = 64
 EVENT_COMMAND_BUFFER = 64
-MIC_SAMPLE_RATE = 48000
+MIC_SAMPLE_RATE = 12000
 MIC_CHANNELS = 1
 MIC_SAMPLE_WIDTH_BYTES = 2
-MIC_BLOCK_FRAMES = 480
+MIC_BLOCK_FRAMES = 120
 MIC_AUDIO_CHUNK_BYTES = MIC_BLOCK_FRAMES * MIC_CHANNELS * MIC_SAMPLE_WIDTH_BYTES
 MIC_AUDIO_QUEUE_CHUNKS = 256
+MIC_TRANSFER_CHUNK_BYTES = 960
+MIC_OPUS_FRAME_SAMPLES = 240
+MIC_OPUS_FRAME_BYTES = MIC_OPUS_FRAME_SAMPLES * MIC_CHANNELS * MIC_SAMPLE_WIDTH_BYTES
+MIC_OPUS_BIT_RATE = 10000
+MIC_TRANSFER_PCM_BLOCKS = 480
+MIC_PACKET_INTERVAL_SECONDS = 0.006
+MIC_START_DELAY_SECONDS = 0.055
+MIC_STOP_DELAY_SECONDS = 0.055
+MIC_PLAY_DELAY_SECONDS = 0.107
+MIC_PLAY_PAYLOAD = bytes.fromhex("0b040000010001000001")
 RX_AUDIO_SAMPLE_RATE = 48000
 RX_AUDIO_CHANNELS = 1
 RX_AUDIO_QUEUE_CHUNKS = 512
-MIC_START_PAYLOAD = bytes.fromhex("00000001000500d2110000000000000000")
-MIC_STOP_PAYLOAD = bytes.fromhex("0200000000000000000000000000000000")
+MIC_TRANSFER_ID = bytes.fromhex("00000100")
 CHASSIS_ACTIONS = {"forward", "back", "left", "right"}
 GIMBAL_ACTIONS = {"gimbal_left", "gimbal_right", "gimbal_up", "gimbal_down", "gimbal_stop"}
 VIDEO_RESOLUTION_ACTIONS = {
@@ -284,6 +294,61 @@ def audio_level_percent(data: bytes) -> int:
         total += sample * sample
     rms = (total / sample_count) ** 0.5
     return _clamp_int(round((rms / 32768.0) * 100), 0, 100)
+
+
+def build_mic_start_payload(packet_count: int, total_bytes: int) -> bytes:
+    if not 1 <= packet_count <= 0xFFFF:
+        raise ValueError("packet_count must be between 1 and 65535")
+    if not 1 <= total_bytes <= 0xFFFF:
+        raise ValueError("total_bytes must be between 1 and 65535")
+    return (
+        b"\x00"
+        + MIC_TRANSFER_ID
+        + int(packet_count).to_bytes(2, "little")
+        + int(total_bytes).to_bytes(2, "little")
+        + b"\x00" * 8
+    )
+
+
+def build_mic_stop_payload(pcm: bytes) -> bytes:
+    return b"\x02" + hashlib.md5(pcm).digest()
+
+
+def encode_mic_pcm(pcm: bytes) -> bytes:
+    if av is None:
+        raise RuntimeError("Host-to-S1 audio requires: pip install av")
+    pending = bytearray(pcm)
+    remainder = len(pending) % MIC_OPUS_FRAME_BYTES
+    if remainder:
+        pending.extend(b"\x00" * (MIC_OPUS_FRAME_BYTES - remainder))
+    codec = av.CodecContext.create("opus", "w")
+    codec.sample_rate = MIC_SAMPLE_RATE
+    codec.layout = "mono"
+    codec.format = "s16"
+    codec.bit_rate = MIC_OPUS_BIT_RATE
+    codec.options = {
+        "application": "voip",
+        "frame_duration": "20",
+        "vbr": "on",
+    }
+    encoded = bytearray()
+    for offset in range(0, len(pending), MIC_OPUS_FRAME_BYTES):
+        frame = av.AudioFrame(
+            format="s16",
+            layout="mono",
+            samples=MIC_OPUS_FRAME_SAMPLES,
+        )
+        frame.sample_rate = MIC_SAMPLE_RATE
+        frame.planes[0].update(pending[offset : offset + MIC_OPUS_FRAME_BYTES])
+        for packet in codec.encode(frame):
+            payload = bytes(packet)
+            encoded.extend(len(payload).to_bytes(2, "little"))
+            encoded.extend(payload)
+    for packet in codec.encode(None):
+        payload = bytes(packet)
+        encoded.extend(len(payload).to_bytes(2, "little"))
+        encoded.extend(payload)
+    return bytes(encoded)
 
 
 def iter_solo_setup(pair_hash1: str, pair_hash2: str):
@@ -526,6 +591,7 @@ class S1Worker(threading.Thread):
         self.tx_stop_event = threading.Event()
         self.mic_stream = None
         self.mic_audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=MIC_AUDIO_QUEUE_CHUNKS)
+        self.mic_clip_buffer = bytearray()
         self.mic_active = False
         self.mic_block_index = 0
         self.audio_rx_decoder = None
@@ -1002,11 +1068,19 @@ class S1Worker(threading.Thread):
     def _send_audio_rx_request(self, sock: socket.socket, target: tuple[str, int]) -> None:
         self._send_dynamic_duss(sock, target, 0x02, 0x01, 0x40, 0x3F, 0x1E, b"\x01", "audio-rx-start")
 
-    def _send_mic_start(self, sock: socket.socket, target: tuple[str, int]) -> None:
-        self._send_dynamic_duss(sock, target, 0x02, 0x09, 0x40, 0x3F, 0x5F, MIC_START_PAYLOAD, "mic-start")
+    def _send_mic_start(
+        self,
+        sock: socket.socket,
+        target: tuple[str, int],
+        packet_count: int,
+        total_bytes: int,
+    ) -> None:
+        payload = build_mic_start_payload(packet_count, total_bytes)
+        self._send_dynamic_duss(sock, target, 0x02, 0x09, 0x40, 0x3F, 0x5F, payload, "mic-start")
 
-    def _send_mic_stop(self, sock: socket.socket, target: tuple[str, int]) -> None:
-        self._send_dynamic_duss(sock, target, 0x02, 0x09, 0x40, 0x3F, 0x5F, MIC_STOP_PAYLOAD, "mic-stop")
+    def _send_mic_stop(self, sock: socket.socket, target: tuple[str, int], pcm: bytes) -> None:
+        payload = build_mic_stop_payload(pcm)
+        self._send_dynamic_duss(sock, target, 0x02, 0x09, 0x40, 0x3F, 0x5F, payload, "mic-stop")
 
     def _mic_callback(self, indata, frames: int, time_info, status) -> None:  # noqa: ANN001
         if status:
@@ -1038,13 +1112,16 @@ class S1Worker(threading.Thread):
         if sd is None:
             self.events.put(AppEvent("error", message="PC microphone capture requires: pip install sounddevice"))
             return
+        if av is None:
+            self.events.put(AppEvent("error", message="Host-to-S1 audio requires: pip install av"))
+            return
         while True:
             try:
                 self.mic_audio_queue.get_nowait()
             except queue.Empty:
                 break
+        self.mic_clip_buffer.clear()
         self.mic_block_index = 0
-        self._send_mic_start(sock, target)
         self.mic_stream = sd.RawInputStream(
             samplerate=MIC_SAMPLE_RATE,
             channels=MIC_CHANNELS,
@@ -1054,7 +1131,7 @@ class S1Worker(threading.Thread):
         )
         self.mic_stream.start()
         self.mic_active = True
-        self.status("Mic streaming")
+        self.status("Mic recording")
         self.log(
             f"[mic] started samplerate={MIC_SAMPLE_RATE} channels={MIC_CHANNELS} "
             f"chunk={MIC_AUDIO_CHUNK_BYTES}"
@@ -1071,9 +1148,10 @@ class S1Worker(threading.Thread):
         was_active = self.mic_active
         self.mic_active = False
         if was_active and sock is not None and target is not None and not self.stop_event.is_set():
-            self._send_mic_stop(sock, target)
-            self.status("Mic stopped")
-            self.log("[mic] stopped")
+            self._drain_mic_capture_queue()
+            self._flush_mic_clip_buffer(sock, target, final=True)
+            self.status("Mic recording sent")
+            self.log("[mic] recording encoded and sent")
 
     def _ensure_audio_rx_decoder(self) -> bool:
         if self.audio_rx_decoder is not None and self.audio_rx_resampler is not None:
@@ -1195,7 +1273,8 @@ class S1Worker(threading.Thread):
         if not audio:
             return
         payload = (
-            struct.pack("<I", self.mic_block_index & 0xFFFFFFFF)
+            struct.pack(">H", self.mic_block_index & 0xFFFF)
+            + b"\x00\x00"
             + b"\x00"
             + struct.pack("<H", len(audio))
             + audio
@@ -1212,15 +1291,70 @@ class S1Worker(threading.Thread):
             f"audio_len={len(audio)} udp_len={len(packet)}"
         )
 
+    def _send_mic_clip(self, sock: socket.socket, target: tuple[str, int], pcm: bytes) -> None:
+        if not pcm:
+            return
+        encoded = encode_mic_pcm(pcm)
+        if not encoded:
+            return
+        chunks = tuple(
+            encoded[offset : offset + MIC_TRANSFER_CHUNK_BYTES]
+            for offset in range(0, len(encoded), MIC_TRANSFER_CHUNK_BYTES)
+        )
+        self.log(
+            f"[audio-tx] pcm={len(pcm)} opus={len(encoded)} "
+            f"blocks={len(chunks)}"
+        )
+        self.mic_block_index = 0
+        self._send_mic_start(sock, target, len(chunks), len(encoded))
+        time.sleep(MIC_START_DELAY_SECONDS)
+        for index, chunk in enumerate(chunks):
+            self._send_mic_audio_block(sock, target, chunk)
+            if index + 1 < len(chunks):
+                time.sleep(MIC_PACKET_INTERVAL_SECONDS)
+        time.sleep(MIC_STOP_DELAY_SECONDS)
+        self._send_mic_stop(sock, target, encoded)
+        time.sleep(MIC_PLAY_DELAY_SECONDS)
+        self._send_dynamic_duss(
+            sock,
+            target,
+            0x02,
+            0x09,
+            0x40,
+            0x3F,
+            0xB3,
+            MIC_PLAY_PAYLOAD,
+            "mic-play",
+        )
+
+    def _drain_mic_capture_queue(self) -> None:
+        while True:
+            try:
+                self.mic_clip_buffer.extend(self.mic_audio_queue.get_nowait())
+            except queue.Empty:
+                return
+
+    def _flush_mic_clip_buffer(
+        self,
+        sock: socket.socket,
+        target: tuple[str, int],
+        final: bool,
+    ) -> None:
+        clip_bytes = MIC_TRANSFER_PCM_BLOCKS * MIC_AUDIO_CHUNK_BYTES
+        while len(self.mic_clip_buffer) >= clip_bytes:
+            pcm = bytes(self.mic_clip_buffer[:clip_bytes])
+            del self.mic_clip_buffer[:clip_bytes]
+            self._send_mic_clip(sock, target, pcm)
+        if final and self.mic_clip_buffer:
+            pcm = bytes(self.mic_clip_buffer)
+            self.mic_clip_buffer.clear()
+            self._send_mic_clip(sock, target, pcm)
+
     def _consume_mic_audio(self, sock: socket.socket, target: tuple[str, int]) -> None:
         if not self.mic_active:
             return
-        for _ in range(8):
-            try:
-                audio = self.mic_audio_queue.get_nowait()
-            except queue.Empty:
-                return
-            self._send_mic_audio_block(sock, target, audio)
+        self._drain_mic_capture_queue()
+        self._flush_mic_clip_buffer(sock, target, final=False)
 
     def _send_gun_type(self, sock: socket.socket, target: tuple[str, int], gun_type: str) -> None:
         if gun_type == "physical":
@@ -2407,7 +2541,7 @@ class UnifiedApp(tk.Tk):
                 pass
             self.audio_tx_clear_job = None
         self._queue_event_command("mic_start")
-        self.status_var.set("Mic start")
+        self.status_var.set("Mic recording")
 
     def release_mic(self) -> None:
         if self.worker is None:
@@ -2419,7 +2553,7 @@ class UnifiedApp(tk.Tk):
             except tk.TclError:
                 pass
         self.audio_tx_clear_job = self.after(250, lambda: self.audio_tx_level_var.set(0))
-        self.status_var.set("Mic stop")
+        self.status_var.set("Sending Mic recording")
 
     def request_audio_rx(self) -> None:
         if self.worker is None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import queue
 import threading
@@ -20,12 +21,77 @@ MIC_BLOCK_FRAMES = 480
 MIC_AUDIO_CHUNK_BYTES = (
     MIC_BLOCK_FRAMES * MIC_CHANNELS * MIC_SAMPLE_WIDTH_BYTES
 )
-MIC_START_PAYLOAD = bytes.fromhex(
-    "00000001000500d2110000000000000000"
-)
-MIC_STOP_PAYLOAD = bytes.fromhex(
-    "0200000000000000000000000000000000"
-)
+TX_SAMPLE_RATE = 12000
+TX_BLOCK_FRAMES = 120
+TX_CAPTURE_CHUNK_BYTES = TX_BLOCK_FRAMES * MIC_CHANNELS * MIC_SAMPLE_WIDTH_BYTES
+OPUS_FRAME_SAMPLES = 240
+OPUS_FRAME_BYTES = OPUS_FRAME_SAMPLES * MIC_CHANNELS * MIC_SAMPLE_WIDTH_BYTES
+OPUS_BIT_RATE = 10000
+AUDIO_TRANSFER_ID = bytes.fromhex("00000100")
+AUDIO_TRANSFER_PCM_BLOCKS = 480
+AUDIO_PACKET_INTERVAL_SECONDS = 0.006
+AUDIO_START_DELAY_SECONDS = 0.055
+AUDIO_STOP_DELAY_SECONDS = 0.055
+AUDIO_PLAY_DELAY_SECONDS = 0.107
+AUDIO_PLAY_PAYLOAD = bytes.fromhex("0b040000010001000001")
+
+
+def build_audio_start_payload(packet_count: int, total_bytes: int) -> bytes:
+    if not 1 <= packet_count <= 0xFFFF:
+        raise ValueError("packet_count must be between 1 and 65535")
+    if not 1 <= total_bytes <= 0xFFFF:
+        raise ValueError("total_bytes must be between 1 and 65535")
+    return (
+        b"\x00"
+        + AUDIO_TRANSFER_ID
+        + int(packet_count).to_bytes(2, "little")
+        + int(total_bytes).to_bytes(2, "little")
+        + b"\x00" * 8
+    )
+
+
+def build_audio_stop_payload(pcm: bytes) -> bytes:
+    return b"\x02" + hashlib.md5(pcm).digest()
+
+
+def encode_pcm_opus_stream(pcm: bytes) -> bytes:
+    """Encode 12 kHz mono s16 PCM to the S1 length-prefixed Opus stream."""
+    try:
+        import av
+    except ImportError as exc:
+        raise RuntimeError("Host-to-S1 audio requires av") from exc
+    pending = bytearray(pcm)
+    remainder = len(pending) % OPUS_FRAME_BYTES
+    if remainder:
+        pending.extend(b"\x00" * (OPUS_FRAME_BYTES - remainder))
+    codec = av.CodecContext.create("opus", "w")
+    codec.sample_rate = TX_SAMPLE_RATE
+    codec.layout = "mono"
+    codec.format = "s16"
+    codec.bit_rate = OPUS_BIT_RATE
+    codec.options = {
+        "application": "voip",
+        "frame_duration": "20",
+        "vbr": "on",
+    }
+    encoded = bytearray()
+    for offset in range(0, len(pending), OPUS_FRAME_BYTES):
+        frame = av.AudioFrame(
+            format="s16",
+            layout="mono",
+            samples=OPUS_FRAME_SAMPLES,
+        )
+        frame.sample_rate = TX_SAMPLE_RATE
+        frame.planes[0].update(pending[offset : offset + OPUS_FRAME_BYTES])
+        for packet in codec.encode(frame):
+            payload = bytes(packet)
+            encoded.extend(len(payload).to_bytes(2, "little"))
+            encoded.extend(payload)
+    for packet in codec.encode(None):
+        payload = bytes(packet)
+        encoded.extend(len(payload).to_bytes(2, "little"))
+        encoded.extend(payload)
+    return bytes(encoded)
 
 
 class OpusDecoder:
@@ -141,6 +207,7 @@ class Audio:
         self._play_lock = threading.Lock()
         self._microphone_owns_play_lock = False
         self._file_action: AudioFileAction | None = None
+        self._manual_pcm = bytearray()
 
     def request_rx(self) -> bool:
         """Ask the robot to start sending Opus microphone frames."""
@@ -155,38 +222,82 @@ class Audio:
         return True
 
     def start_tx(self) -> bool:
-        """Start a PC-to-robot 48 kHz mono PCM audio session."""
+        """Begin buffering a PC-to-robot PCM clip."""
         self._block_index = 0
-        self._robot.send_duss(
-            0x02,
-            0x09,
-            0x40,
-            0x3F,
-            0x5F,
-            MIC_START_PAYLOAD,
-        )
+        self._manual_pcm.clear()
         return True
 
     def stop_tx(self) -> bool:
-        self._robot.send_duss(
-            0x02,
-            0x09,
-            0x40,
-            0x3F,
-            0x5F,
-            MIC_STOP_PAYLOAD,
-        )
+        self._flush_manual_pcm(final=True)
         return True
 
     def send_pcm_block(self, pcm: bytes) -> bool:
         if not pcm:
             return False
-        view = memoryview(pcm)
-        for offset in range(0, len(view), MIC_AUDIO_CHUNK_BYTES):
-            chunk = bytes(view[offset : offset + MIC_AUDIO_CHUNK_BYTES])
-            self._robot.send_audio_block(chunk, self._block_index)
-            self._block_index = (self._block_index + 1) & 0xFFFFFFFF
+        self._manual_pcm.extend(pcm)
+        self._flush_manual_pcm(final=False)
         return True
+
+    def _flush_manual_pcm(self, final: bool) -> None:
+        clip_bytes = AUDIO_TRANSFER_PCM_BLOCKS * TX_CAPTURE_CHUNK_BYTES
+        while len(self._manual_pcm) >= clip_bytes:
+            clip = bytes(self._manual_pcm[:clip_bytes])
+            del self._manual_pcm[:clip_bytes]
+            self._send_pcm_clip(clip)
+        if final and self._manual_pcm:
+            clip = bytes(self._manual_pcm)
+            self._manual_pcm.clear()
+            self._send_pcm_clip(clip)
+
+    def _send_pcm_clip(self, pcm: bytes) -> None:
+        if not pcm:
+            return
+        encoded = self._encode_pcm(pcm)
+        if not encoded:
+            return
+        chunks = tuple(
+            encoded[offset : offset + MIC_AUDIO_CHUNK_BYTES]
+            for offset in range(0, len(encoded), MIC_AUDIO_CHUNK_BYTES)
+        )
+        self._robot.log(
+            f"[audio-tx] pcm={len(pcm)} opus={len(encoded)} "
+            f"blocks={len(chunks)}"
+        )
+        self._robot.send_duss(
+            0x02,
+            0x09,
+            0x40,
+            0x3F,
+            0x5F,
+            build_audio_start_payload(len(chunks), len(encoded)),
+        )
+        time.sleep(AUDIO_START_DELAY_SECONDS)
+        for index, chunk in enumerate(chunks):
+            self._robot.send_audio_block(chunk, index)
+            if index + 1 < len(chunks):
+                time.sleep(AUDIO_PACKET_INTERVAL_SECONDS)
+        time.sleep(AUDIO_STOP_DELAY_SECONDS)
+        self._robot.send_duss(
+            0x02,
+            0x09,
+            0x40,
+            0x3F,
+            0x5F,
+            build_audio_stop_payload(encoded),
+        )
+        time.sleep(AUDIO_PLAY_DELAY_SECONDS)
+        self._robot.send_duss(
+            0x02,
+            0x09,
+            0x40,
+            0x3F,
+            0xB3,
+            AUDIO_PLAY_PAYLOAD,
+        )
+
+    @staticmethod
+    def _encode_pcm(pcm: bytes) -> bytes:
+        return encode_pcm_opus_stream(pcm)
 
     def _queue_pcm(self, pcm: bytes) -> None:
         if not pcm:
@@ -221,14 +332,17 @@ class Audio:
         self._queue_pcm(pcm)
 
     def _tx_loop(self) -> None:
-        while not self._tx_stop.is_set():
+        while True:
             try:
                 pcm = self._tx_queue.get(timeout=0.1)
             except queue.Empty:
+                if self._tx_stop.is_set():
+                    break
                 continue
             if pcm is None:
                 break
             self.send_pcm_block(pcm)
+        self.stop_tx()
 
     def start_microphone(
         self,
@@ -265,10 +379,10 @@ class Audio:
         self._tx_thread.start()
         try:
             stream = sounddevice.RawInputStream(
-                samplerate=MIC_SAMPLE_RATE,
+                samplerate=TX_SAMPLE_RATE,
                 channels=MIC_CHANNELS,
                 dtype="int16",
-                blocksize=MIC_BLOCK_FRAMES,
+                blocksize=TX_BLOCK_FRAMES,
                 device=device,
                 callback=self._microphone_callback,
             )
@@ -277,7 +391,6 @@ class Audio:
         except Exception:
             try:
                 self._stop_tx_worker()
-                self.stop_tx()
             finally:
                 self._microphone_owns_play_lock = False
                 self._play_lock.release()
@@ -316,12 +429,9 @@ class Audio:
         finally:
             self._stop_tx_worker()
             if stream is not None:
-                try:
-                    self.stop_tx()
-                finally:
-                    if self._microphone_owns_play_lock:
-                        self._microphone_owns_play_lock = False
-                        self._play_lock.release()
+                if self._microphone_owns_play_lock:
+                    self._microphone_owns_play_lock = False
+                    self._play_lock.release()
             elif self._microphone_owns_play_lock:
                 self._microphone_owns_play_lock = False
                 self._play_lock.release()
@@ -342,7 +452,7 @@ class Audio:
             resampler = av.AudioResampler(
                 format="s16",
                 layout="mono",
-                rate=MIC_SAMPLE_RATE,
+                rate=TX_SAMPLE_RATE,
             )
             pending = bytearray()
             for frame in container.decode(audio=0):
@@ -380,18 +490,10 @@ class Audio:
             raise RuntimeError("Another Host-to-S1 audio stream is active")
         try:
             self.start_tx()
-            deadline = time.monotonic()
             for pcm in self._pcm_from_audio_file(filename):
                 if stop_event is not None and stop_event.is_set():
                     return False
                 self.send_pcm_block(pcm)
-                deadline += MIC_BLOCK_FRAMES / MIC_SAMPLE_RATE
-                delay = deadline - time.monotonic()
-                if delay > 0.0:
-                    if stop_event is None:
-                        time.sleep(delay)
-                    elif stop_event.wait(delay):
-                        return False
             return True
         finally:
             try:
