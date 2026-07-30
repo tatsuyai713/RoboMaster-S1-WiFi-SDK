@@ -99,17 +99,24 @@ class LabBridgeTemplateTests(unittest.TestCase):
         self.assertNotIn("receiver_child_code", self.source)
         self.assertNotIn('Popen(["/data/python_files/bin/python"', self.source)
         self.assertIn('root_me("threading")', self.source)
-        self.assertEqual(self.source.count("start_new_thread("), 2)
+        self.assertEqual(self.source.count("start_new_thread("), 3)
         self.assertIn("rx.setblocking(True)", self.source)
         self.assertIn(
-            "telemetry_values = read_telemetry_values(state, sample_time)",
+            "values = read_telemetry_values(state, sample_time)",
             self.source,
         )
         self.assertIn("tx.sendto(", self.source)
         telemetry_sender = self.source.split("def send_telemetry", 1)[1].split(
             "def start", 1
         )[0]
-        self.assertIn("read_telemetry_values(state, sample_time)", telemetry_sender)
+        self.assertNotIn(
+            "read_telemetry_values(state, sample_time)",
+            telemetry_sender,
+        )
+        self.assertIn(
+            'telemetry_values = state["telemetry_values"].copy()',
+            telemetry_sender,
+        )
         telemetry_reader = self.source.split("def read_telemetry_values", 1)[1].split(
             "def build_telemetry_text", 1
         )[0]
@@ -119,7 +126,6 @@ class LabBridgeTemplateTests(unittest.TestCase):
         )
         self.assertEqual(telemetry_reader.count("chassis_ctrl.get_attitude"), 1)
         self.assertEqual(telemetry_reader.count("gimbal_ctrl.get_axis_angle"), 2)
-        self.assertNotIn("TELEMETRY_SAMPLE_PERIOD_SEC", self.source)
         self.assertNotIn("sample_telemetry_value", self.source)
 
     def test_motion_commands_follow_persistent_lab_api_semantics(self) -> None:
@@ -135,6 +141,14 @@ class LabBridgeTemplateTests(unittest.TestCase):
         self.assertIn('"anticlockwise": "anticlockwise"', self.source)
         self.assertIn("return safe_call(chassis_ctrl.stop)", self.source)
         self.assertIn("return safe_call(gimbal_ctrl.stop)", self.source)
+        self.assertIn(
+            "safe_call(chassis_ctrl.set_follow_gimbal_offset, 0)",
+            self.source,
+        )
+        self.assertIn(
+            "safe_call(gimbal_ctrl.set_follow_chassis_offset, 0)",
+            self.source,
+        )
         self.assertNotIn('"clockwise": "chassis_clockwise"', self.source)
         self.assertNotIn("safe_call(chassis_ctrl.rotate_with_speed", self.source)
         self.assertIn(
@@ -156,11 +170,21 @@ class LabBridgeTemplateTests(unittest.TestCase):
             self.source,
         )
         self.assertIn(
-            'controller_call("ir_blaster_ctrl", "fire_once")',
+            "safe_call(ir_blaster_ctrl.fire_once)",
             self.source,
         )
-        self.assertNotIn("LED_GUN_OFF_TIME", self.source)
-        self.assertNotIn("def service_fire_events", self.source)
+        self.assertIn("safe_call(led_ctrl.gun_led_on)", self.source)
+        self.assertIn("safe_call(led_ctrl.gun_led_off)", self.source)
+        self.assertIn("safe_call(led_ctrl.gun_on)", self.source)
+        self.assertIn("safe_call(led_ctrl.gun_off)", self.source)
+        self.assertIn("BLASTER_LED_DURATION_SEC = 0.5", self.source)
+        self.assertIn("TELEMETRY_SAMPLE_PERIOD_SEC = 0.02", self.source)
+        self.assertIn("def service_blaster_led", self.source)
+        self.assertIn("service_blaster_led(state, sample_time)", self.source)
+        self.assertIn(
+            "time_module.sleep(TELEMETRY_SAMPLE_PERIOD_SEC)",
+            self.source,
+        )
         self.assertIn("vision_detection_value(", self.source)
         self.assertIn("vision_color_value(", self.source)
         self.assertIn("sound_detection_value(", self.source)
@@ -170,6 +194,7 @@ class LabBridgeTemplateTests(unittest.TestCase):
         self.assertIn("while drain_count < 64:", self.source)
         self.assertIn('state["incoming_commands"].append(incoming)', self.source)
         self.assertIn('state["latest_motion_command"] = incoming', self.source)
+        self.assertIn("latest.update(incoming)", self.source)
         self.assertIn(
             'command = state["incoming_commands"][command_head]',
             self.source,

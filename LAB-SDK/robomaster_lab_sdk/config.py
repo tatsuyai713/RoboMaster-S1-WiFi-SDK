@@ -8,7 +8,7 @@ class LabSdkConfig:
     control_port: int = 40923
     telemetry_port: int = 40924
     control_period_sec: float = 0.02
-    telemetry_period_sec: float = 0.1
+    telemetry_period_sec: float = 0.02
     command_timeout_sec: float = 0.3
     command_decay_per_tick: float = 0.92
     command_zero_epsilon: float = 0.02

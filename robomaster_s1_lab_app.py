@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from pathlib import Path
 import queue
 import sys
@@ -60,6 +61,7 @@ class LabApp(tk.Tk):
         self.telemetry_values: dict[str, float | None] = {}
         self.telemetry_sequence = 0
         self.pending_telemetry = None
+        self.telemetry_packet_times = deque(maxlen=200)
         self.last_dsp_md5: str | None = None
         self.last_lab_guid: str | None = None
         self.last_lab_sign: str | None = None
@@ -87,6 +89,8 @@ class LabApp(tk.Tk):
 
         self.telemetry_vars = {
             "seq": tk.StringVar(value="-"),
+            "robot_seq": tk.StringVar(value="-"),
+            "rx_hz": tk.StringVar(value="-"),
             "time_ms": tk.StringVar(value="-"),
             "x": tk.StringVar(value="-"),
             "y": tk.StringVar(value="-"),
@@ -224,7 +228,13 @@ class LabApp(tk.Tk):
         mode_frame = ttk.Frame(panel)
         mode_frame.grid(row=3, column=1, columnspan=2, sticky="ew", pady=3)
         ttk.Radiobutton(mode_frame, text="Free", variable=self.robot_mode_var, value="free", command=self.set_robot_mode).pack(side="left")
-        ttk.Radiobutton(mode_frame, text="Follow", variable=self.robot_mode_var, value="gimbal_follow", command=self.set_robot_mode).pack(side="left", padx=(8, 0))
+        ttk.Radiobutton(
+            mode_frame,
+            text="Gimbal follows chassis",
+            variable=self.robot_mode_var,
+            value="gimbal_follow",
+            command=self.set_robot_mode,
+        ).pack(side="left", padx=(8, 0))
 
         self._motion_button(panel, "Forward", 4, 1, "chassis", lambda: self.drive_chassis(x=self.speed_var.get()))
         self._motion_button(panel, "Left", 5, 0, "chassis", lambda: self.drive_chassis(y=-self.speed_var.get()))
@@ -241,7 +251,7 @@ class LabApp(tk.Tk):
         self._motion_button(panel, "Gimbal Right", 9, 2, "gimbal", lambda: self.drive_gimbal(yaw=self.gimbal_var.get() * MAX_UI_GIMBAL_SPEED))
         self._motion_button(panel, "Gimbal Down", 10, 1, "gimbal", lambda: self.drive_gimbal(pitch=-self.gimbal_var.get() * MAX_UI_GIMBAL_SPEED))
 
-        ttk.Button(panel, text="LED GUN", command=lambda: self.fire("led")).grid(row=11, column=0, columnspan=1, sticky="ew", padx=3, pady=(10, 3))
+        ttk.Button(panel, text="IR + LED Blaster", command=lambda: self.fire("led")).grid(row=11, column=0, columnspan=1, sticky="ew", padx=3, pady=(10, 3))
         ttk.Button(panel, text="Physical GUN", command=lambda: self.fire("physical")).grid(row=11, column=1, columnspan=2, sticky="ew", padx=3, pady=(10, 3))
         return panel
 
@@ -531,6 +541,7 @@ class LabApp(tk.Tk):
     def _host_bridge_started(self, bridge) -> None:  # noqa: ANN001
         self.bridge_starting = False
         self.bridge = bridge
+        bridge.on_telemetry(self.queue_packet_telemetry)
         self.status_var.set("Host bridge running")
         self.log(
             f"[bridge] started tx={self.robot_ip_var.get().strip()}:{self.control_port_var.get()} "
@@ -659,6 +670,35 @@ class LabApp(tk.Tk):
         with self.telemetry_lock:
             self.telemetry_values["x"] = value[0]
             self.telemetry_values["y"] = value[1]
+
+    def queue_packet_telemetry(self, telemetry) -> None:  # noqa: ANN001
+        """Cache actual robot packet sequence and measured receive rate."""
+        now = time.monotonic()
+        with self.telemetry_lock:
+            self.telemetry_packet_times.append(now)
+            cutoff = now - 1.0
+            while (len(self.telemetry_packet_times) > 1
+                   and self.telemetry_packet_times[0] < cutoff):
+                self.telemetry_packet_times.popleft()
+            if len(self.telemetry_packet_times) > 1:
+                span = (
+                    self.telemetry_packet_times[-1]
+                    - self.telemetry_packet_times[0]
+                )
+                rx_hz = (
+                    (len(self.telemetry_packet_times) - 1) / span
+                    if span > 0.0 else 0.0
+                )
+            else:
+                rx_hz = 0.0
+            self.telemetry_values.update(telemetry.values)
+            self.telemetry_values["robot_seq"] = telemetry.sequence
+            self.telemetry_values["rx_hz"] = rx_hz
+            self.pending_telemetry = (
+                telemetry.sequence,
+                telemetry.timestamp_ms,
+                self.telemetry_values.copy(),
+            )
 
     def queue_velocity(self, value) -> None:  # noqa: ANN001
         with self.telemetry_lock:

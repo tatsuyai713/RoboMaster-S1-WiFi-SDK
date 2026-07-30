@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import threading
+from types import SimpleNamespace
 import unittest
 
 import robomaster_s1_lab_app as lab_app
@@ -34,16 +35,23 @@ class LabGuiProcessTests(unittest.TestCase):
         self.assertNotIn("direct_telemetry_cache", source)
         self.assertNotIn("queue_odometry", source)
 
-    def test_gui_uses_official_sdk_subscription_apis_for_telemetry(self) -> None:
+    def test_gui_uses_raw_packets_for_actual_receive_rate(self) -> None:
         source = inspect.getsource(lab_app.LabApp)
-        self.assertNotIn('lab_robot.on("telemetry"', source)
-        self.assertNotIn(".connected", source)
-        self.assertNotIn("lab_robot.robot_ip", source)
-        self.assertNotIn(".config.", source)
+        self.assertIn(
+            "bridge.on_telemetry(self.queue_packet_telemetry)",
+            source,
+        )
+        self.assertIn('"rx_hz"', source)
+        self.assertIn('"robot_seq"', source)
         self.assertIn("lab_robot.chassis.sub_position(", source)
         self.assertIn("lab_robot.chassis.sub_velocity(", source)
         self.assertIn("lab_robot.chassis.sub_attitude(", source)
         self.assertIn("lab_robot.gimbal.sub_angle(", source)
+
+    def test_follow_mode_is_official_gimbal_follows_chassis_mode(self) -> None:
+        source = inspect.getsource(lab_app.LabApp)
+        self.assertIn('text="Gimbal follows chassis"', source)
+        self.assertIn('value="gimbal_follow"', source)
 
     def test_gui_uses_official_camera_stream_api(self) -> None:
         source = inspect.getsource(lab_app.LabApp)
@@ -79,6 +87,28 @@ class LabGuiProcessTests(unittest.TestCase):
                 "gimbal_yaw": 7.0,
             },
         )
+
+    def test_raw_packet_callback_reports_robot_sequence_and_rx_hz(self) -> None:
+        app = object.__new__(lab_app.LabApp)
+        app.telemetry_lock = threading.Lock()
+        app.telemetry_values = {}
+        app.telemetry_packet_times = lab_app.deque(maxlen=200)
+        app.pending_telemetry = None
+
+        for sequence in range(3):
+            app.queue_packet_telemetry(
+                SimpleNamespace(
+                    sequence=sequence,
+                    timestamp_ms=sequence * 20,
+                    values={"x": float(sequence)},
+                )
+            )
+
+        sequence, timestamp_ms, values = app.pending_telemetry
+        self.assertEqual(sequence, 2)
+        self.assertEqual(timestamp_ms, 40)
+        self.assertEqual(values["robot_seq"], 2)
+        self.assertGreater(values["rx_hz"], 0.0)
 
 
 if __name__ == "__main__":

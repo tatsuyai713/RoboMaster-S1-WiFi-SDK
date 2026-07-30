@@ -255,7 +255,7 @@ class MotionStateTests(unittest.TestCase):
             },
         )
 
-    def test_update_command_sends_complete_latest_motion_snapshot(self) -> None:
+    def test_update_command_sends_only_requested_module_fields(self) -> None:
         robot = object.__new__(Robot)
         robot._command = {
             "x": 0.4,
@@ -276,8 +276,6 @@ class MotionStateTests(unittest.TestCase):
                 "x": 0.4,
                 "y": 0.0,
                 "z": 0.0,
-                "gimbal_pitch": 0.0,
-                "gimbal_yaw": 0.0,
             }],
         )
 
@@ -299,7 +297,7 @@ class MotionStateTests(unittest.TestCase):
         self.assertTrue(chassis.unsub_velocity())
         self.assertNotIn("chassis:velocity", robot.telemetry_requests)
 
-    def test_chassis_update_preserves_current_gimbal_state(self) -> None:
+    def test_chassis_update_does_not_send_a_gimbal_command(self) -> None:
         robot = object.__new__(Robot)
         robot._command = {
             "x": 0.0,
@@ -319,9 +317,6 @@ class MotionStateTests(unittest.TestCase):
             robot.bridge.commands,
             [
                 {
-                    "x": 0.0,
-                    "y": 0.0,
-                    "z": 0.0,
                     "gimbal_pitch": 0.0,
                     "gimbal_yaw": 0.5,
                 },
@@ -329,8 +324,6 @@ class MotionStateTests(unittest.TestCase):
                     "x": 0.3,
                     "y": 0.0,
                     "z": 0.0,
-                    "gimbal_pitch": 0.0,
-                    "gimbal_yaw": 0.5,
                 },
             ],
         )

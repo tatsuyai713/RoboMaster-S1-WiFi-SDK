@@ -1,9 +1,11 @@
 COMMAND_PORT = 40923
 TELEMETRY_PORT = 40924
-TELEMETRY_PERIOD_SEC = 0.1
+TELEMETRY_PERIOD_SEC = 0.02
 MAX_CHASSIS_SPEED = 3.5
 MAX_CHASSIS_YAW_SPEED = 600.0
 MAX_GIMBAL_SPEED = 540.0
+BLASTER_LED_DURATION_SEC = 0.5
+TELEMETRY_SAMPLE_PERIOD_SEC = 0.02
 
 
 def root_me(module):
@@ -62,6 +64,26 @@ def controller_call(controller_name, method_name, *args):
         return safe_call(getattr(controller, method_name), *args)
     except Exception:
         return False
+
+
+def blaster_led_on():
+    try:
+        return safe_call(led_ctrl.gun_led_on)
+    except Exception:
+        try:
+            return safe_call(led_ctrl.gun_on)
+        except Exception:
+            return False
+
+
+def blaster_led_off():
+    try:
+        return safe_call(led_ctrl.gun_led_off)
+    except Exception:
+        try:
+            return safe_call(led_ctrl.gun_off)
+        except Exception:
+            return False
 
 
 def rm_value(name, default=None):
@@ -294,8 +316,10 @@ def set_robot_mode(command):
         safe_call(robot_ctrl.set_mode, rm_define.robot_mode_free)
     elif mode in ("gimbal_follow", "follow", "robot_mode_gimbal_follow"):
         safe_call(robot_ctrl.set_mode, rm_define.robot_mode_gimbal_follow)
+        safe_call(gimbal_ctrl.set_follow_chassis_offset, 0)
     elif mode in ("chassis_follow", "chassis_lead", "robot_mode_chassis_follow"):
         safe_call(robot_ctrl.set_mode, rm_define.robot_mode_chassis_follow)
+        safe_call(chassis_ctrl.set_follow_gimbal_offset, 0)
 
 
 def apply_led(command):
@@ -429,8 +453,8 @@ def apply_generic_call(command):
         brightness = int(number(params, "brightness", 255))
         effect_name = str(params.get("effect", "on")).lower()
         if brightness <= 0 or effect_name == "off":
-            return safe_call(led_ctrl.gun_led_off)
-        return safe_call(led_ctrl.gun_led_on)
+            return blaster_led_off()
+        return blaster_led_on()
 
     if module == "armor" and method == "set_hit_sensitivity":
         return controller_call("armor_ctrl", "set_hit_sensitivity", int(number(params, "sensitivity", 5)))
@@ -474,12 +498,19 @@ def apply_generic_call(command):
     return False
 
 
-def apply_fire(command, time_module):
+def apply_fire(command, state, time_module):
     if not command.get("fire", False):
         return
     gun_type = str(command.get("gun_type", command.get("fire_type", "physical"))).lower()
     if gun_type in ("ir", "infrared", "led"):
-        controller_call("ir_blaster_ctrl", "fire_once")
+        try:
+            blaster_led_on()
+            safe_call(ir_blaster_ctrl.fire_once)
+            state["blaster_led_off_time"] = (
+                time_module.time() + BLASTER_LED_DURATION_SEC
+            )
+        except Exception:
+            pass
     else:
         safe_call(gun_ctrl.fire_once)
     command["fire"] = False
@@ -527,7 +558,7 @@ def apply_gimbal_motion(command):
     )
 
 
-def apply_command(command, time_module):
+def apply_command(command, state, time_module):
     event_only = (
         (command.get("led", False) or command.get("fire", False) or ("module" in command and "method" in command))
         and not command.get("stop", False)
@@ -535,7 +566,7 @@ def apply_command(command, time_module):
         and "mode" not in command
     )
     apply_led(command)
-    apply_fire(command, time_module)
+    apply_fire(command, state, time_module)
     generic_handled = False
     if "module" in command and "method" in command:
         generic_handled = apply_generic_call(command)
@@ -654,8 +685,14 @@ def store_incoming(data, source, state, json_module, time_module):
         )
         if motion_only:
             # Velocity commands describe the latest desired state. Retaining
-            # every intermediate packet creates seconds of control lag.
-            state["latest_motion_command"] = incoming
+            # every intermediate packet creates seconds of control lag. Merge
+            # partial chassis and gimbal updates so neither module injects
+            # zero commands into the other or loses a simultaneous update.
+            latest = state["latest_motion_command"]
+            if latest is None:
+                state["latest_motion_command"] = incoming
+            else:
+                latest.update(incoming)
         else:
             state["incoming_commands"].append(incoming)
     finally:
@@ -703,7 +740,7 @@ def control_commands(state, time_module):
         finally:
             lock.release()
         if command is not None:
-            apply_command(command, time_module)
+            apply_command(command, state, time_module)
         lock.acquire()
         try:
             more_commands = (
@@ -716,6 +753,26 @@ def control_commands(state, time_module):
             command_event.set()
 
 
+def sample_telemetry(state, time_module):
+    while state["running"]:
+        sample_time = time_module.time()
+        values = read_telemetry_values(state, sample_time)
+        lock = state["telemetry_lock"]
+        lock.acquire()
+        try:
+            state["telemetry_values"] = values
+        finally:
+            lock.release()
+        time_module.sleep(TELEMETRY_SAMPLE_PERIOD_SEC)
+
+
+def service_blaster_led(state, now):
+    off_time = state["blaster_led_off_time"]
+    if off_time is not None and now >= off_time:
+        blaster_led_off()
+        state["blaster_led_off_time"] = None
+
+
 def send_telemetry(state, tx, time_module, select_module):
     next_send_time = time_module.time()
     while state["running"]:
@@ -723,7 +780,13 @@ def send_telemetry(state, tx, time_module, select_module):
         if wait_time > 0:
             select_module.select([], [], [], wait_time)
         sample_time = time_module.time()
-        telemetry_values = read_telemetry_values(state, sample_time)
+        service_blaster_led(state, sample_time)
+        lock = state["telemetry_lock"]
+        lock.acquire()
+        try:
+            telemetry_values = state["telemetry_values"].copy()
+        finally:
+            lock.release()
         sequence = state["sequence"]
         telemetry_text = build_telemetry_text(
             sequence,
@@ -791,6 +854,17 @@ def start():
             "incoming_command_head": 0,
             "latest_motion_command": None,
             "command_event": threading_module.Event(),
+            "blaster_led_off_time": None,
+            "telemetry_lock": thread_module.allocate_lock(),
+            "telemetry_values": {
+                "x": None,
+                "y": None,
+                "yaw": None,
+                "vx": None,
+                "vy": None,
+                "gimbal_yaw": None,
+                "gimbal_pitch": None,
+            },
             "running": True,
             "previous_x": None,
             "previous_x_time": None,
@@ -799,6 +873,7 @@ def start():
         }
         thread_module.start_new_thread(receive_commands, (rx, state, json_module, time_module))
         thread_module.start_new_thread(control_commands, (state, time_module))
+        thread_module.start_new_thread(sample_telemetry, (state, time_module))
         send_telemetry(state, tx, time_module, select_module)
     except Exception as exc:
         print("child udp bridge failed:", str(exc))

@@ -514,22 +514,24 @@ class Robot:
     def update_command(self, **values: float) -> bool:
         with self._command_lock:
             self._command.update(values)
-            # Motion is state, not an ordered event. Send a complete snapshot
-            # so the robot can discard stale packets without losing an axis.
-            command = dict(self._command)
-            if command == self._last_sent_command:
+            complete_state = dict(self._command)
+            if complete_state == self._last_sent_command:
                 return True
-            self._last_sent_command = command
+            # Send only the module fields supplied by this API call. Sending
+            # zero-valued gimbal fields with a chassis command disables the
+            # robot's native gimbal-follows-chassis coupling.
+            command = dict(values)
+            self._last_sent_command = complete_state
         try:
             accepted = self.bridge.send(**command)
             if not accepted:
                 with self._command_lock:
-                    if self._last_sent_command == command:
+                    if self._last_sent_command == complete_state:
                         self._last_sent_command = None
             return accepted
         except Exception:
             with self._command_lock:
-                if self._last_sent_command == command:
+                if self._last_sent_command == complete_state:
                     self._last_sent_command = None
             return False
 
@@ -580,15 +582,17 @@ class Robot:
         if key not in {"free", "gimbal_follow", "gimbal_lead", "follow", "chassis_follow", "chassis_lead"}:
             raise ValueError("mode must be free, gimbal_follow, or chassis_follow")
         bridge_mode = {
-            "gimbal_lead": "gimbal_follow",
-            "chassis_lead": "chassis_follow",
+            "gimbal_lead": "chassis_follow",
+            "chassis_lead": "gimbal_follow",
+            "follow": "chassis_follow",
         }.get(key, key)
         accepted = self.bridge.set_robot_mode(bridge_mode)
         if accepted:
             self._robot_mode = {
                 "gimbal_lead": "gimbal_lead",
-                "follow": "gimbal_follow",
-                "chassis_follow": "chassis_lead",
+                "follow": "gimbal_lead",
+                "chassis_follow": "gimbal_lead",
+                "gimbal_follow": "chassis_lead",
             }.get(key, key)
         return accepted
 
