@@ -52,9 +52,9 @@ class Chassis:
 
     def drive_speed(self, x: float = 0.0, y: float = 0.0, z: float = 0.0, timeout: float | None = None) -> bool:
         accepted = self._robot.update_command(
-            x=float(x) / self._robot.config.max_chassis_speed,
-            y=float(y) / self._robot.config.max_chassis_speed,
-            z=float(z) / self._robot.config.max_chassis_yaw_speed,
+            x=float(x),
+            y=float(y),
+            z=float(z),
         )
         if accepted:
             self._arm_speed_timeout(timeout)

@@ -76,8 +76,6 @@ def _tx_process_main(
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
         _put_latest(status_queue, ("tx-start", None))
         while not stop_event.is_set():
-            if wake_event is not None:
-                wake_event.clear()
             items_to_send = []
             for _ in range(MAX_ORDERED_COMMANDS):
                 try:
@@ -91,9 +89,13 @@ def _tx_process_main(
 
             if not items_to_send:
                 if wake_event is None:
-                    stop_event.wait(0.1)
+                    stop_event.wait(0.01)
                 else:
-                    wake_event.wait(0.1)
+                    # multiprocessing.Queue uses a feeder thread. The wake can
+                    # arrive just before the item becomes visible to get_nowait.
+                    # Retry quickly instead of adding up to 100 ms of latency.
+                    wake_event.wait(0.01)
+                    wake_event.clear()
                 continue
 
             try:

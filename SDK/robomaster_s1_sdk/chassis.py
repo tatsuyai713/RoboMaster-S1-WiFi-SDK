@@ -18,14 +18,12 @@ class Chassis:
 
         x is forward/backward m/s, y is lateral m/s, z is yaw speed.
         """
-        cardinal_actions = {
-            (1.0, 0.0, 0.0): "forward",
-            (-1.0, 0.0, 0.0): "back",
-            (0.0, 1.0, 0.0): "left",
-            (0.0, -1.0, 0.0): "right",
-            (0.0, 0.0, 0.0): "stop",
-        }
-        action = cardinal_actions.get((float(x), float(y), float(z)))
+        x, y, z = float(x), float(y), float(z)
+        action = None
+        if z == 0.0 and y == 0.0:
+            action = "forward" if x > 0.0 else "back" if x < 0.0 else "stop"
+        elif z == 0.0 and x == 0.0:
+            action = "left" if y > 0.0 else "right"
         if action is not None and timeout is None:
             self._robot.set_control_action(action, timeout=None)
             return True

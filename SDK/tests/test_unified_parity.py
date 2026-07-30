@@ -70,9 +70,9 @@ class UnifiedPathParityTests(unittest.TestCase):
     def test_official_gimbal_speed_is_scaled_before_raw_encoding(self) -> None:
         robot = Robot()
         robot.set_gimbal_velocity(30, -60)
-        self.assertEqual(robot._control_name, "gimbal_velocity")
+        self.assertEqual(robot._gimbal_name, "gimbal_velocity")
         self.assertEqual(
-            robot._control_payload,
+            robot._gimbal_payload,
             unified.build_gimbal_velocity_payload(0.25, -0.5),
         )
 

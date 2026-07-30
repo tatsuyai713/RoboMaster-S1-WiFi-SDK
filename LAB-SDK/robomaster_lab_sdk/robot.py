@@ -64,6 +64,7 @@ class Robot:
             "gimbal_yaw": 0.0,
         }
         self._command_lock = threading.RLock()
+        self._last_sent_command: dict[str, float] | None = None
         self._lab_keepalive_stop = threading.Event()
         self._lab_keepalive_thread: threading.Thread | None = None
         self._telemetry_requests: dict[str, tuple[set[str], int]] = {}
@@ -422,6 +423,8 @@ class Robot:
     def start_lab_bridge(self) -> None:
         if self._host_bridge_started:
             return
+        with self._command_lock:
+            self._last_sent_command = None
         if any(self.bridge.worker_pids.values()):
             self.bridge.close()
             self.bridge = self._create_bridge()
@@ -453,6 +456,8 @@ class Robot:
             self.bridge.close()
         finally:
             self._host_bridge_started = False
+            with self._command_lock:
+                self._last_sent_command = None
             self.bridge = self._create_bridge()
 
     def _wait_for_lab_bridge(self) -> None:
@@ -509,9 +514,23 @@ class Robot:
     def update_command(self, **values: float) -> bool:
         with self._command_lock:
             self._command.update(values)
+            # Motion is state, not an ordered event. Send a complete snapshot
+            # so the robot can discard stale packets without losing an axis.
+            command = dict(self._command)
+            if command == self._last_sent_command:
+                return True
+            self._last_sent_command = command
         try:
-            return self.bridge.send(**values)
+            accepted = self.bridge.send(**command)
+            if not accepted:
+                with self._command_lock:
+                    if self._last_sent_command == command:
+                        self._last_sent_command = None
+            return accepted
         except Exception:
+            with self._command_lock:
+                if self._last_sent_command == command:
+                    self._last_sent_command = None
             return False
 
     def send_once(self, **values: object) -> bool:

@@ -36,8 +36,8 @@ class Gimbal:
 
     def drive_speed(self, pitch_speed: float = 30.0, yaw_speed: float = 30.0) -> bool:
         return self._robot.update_command(
-            gimbal_pitch=float(pitch_speed) / self._robot.config.max_gimbal_speed,
-            gimbal_yaw=float(yaw_speed) / self._robot.config.max_gimbal_speed,
+            gimbal_pitch=float(pitch_speed),
+            gimbal_yaw=float(yaw_speed),
         )
 
     def _stop(self) -> None:

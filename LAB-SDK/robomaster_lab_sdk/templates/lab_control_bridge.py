@@ -486,24 +486,44 @@ def apply_fire(command, time_module):
 
 
 def apply_chassis_motion(command):
-    vx = clamp(number(command, "x", number(command, "vx", 0.0)), -1.0, 1.0)
-    vy = clamp(number(command, "y", number(command, "vy", 0.0)), -1.0, 1.0)
-    yaw = clamp(number(command, "z", number(command, "chassis_yaw_rate", 0.0)), -1.0, 1.0)
+    vx = clamp(
+        number(command, "x", number(command, "vx", 0.0)),
+        -MAX_CHASSIS_SPEED,
+        MAX_CHASSIS_SPEED,
+    )
+    vy = clamp(
+        number(command, "y", number(command, "vy", 0.0)),
+        -MAX_CHASSIS_SPEED,
+        MAX_CHASSIS_SPEED,
+    )
+    yaw = clamp(
+        number(command, "z", number(command, "chassis_yaw_rate", 0.0)),
+        -MAX_CHASSIS_YAW_SPEED,
+        MAX_CHASSIS_YAW_SPEED,
+    )
     return safe_call(
         chassis_ctrl.move_with_speed,
-        vx * MAX_CHASSIS_SPEED,
-        vy * MAX_CHASSIS_SPEED,
-        yaw * MAX_CHASSIS_YAW_SPEED,
+        vx,
+        vy,
+        yaw,
     )
 
 
 def apply_gimbal_motion(command):
-    gp = clamp(number(command, "gimbal_pitch", number(command, "gimbal_pitch_rate", 0.0)), -1.0, 1.0)
-    gy = clamp(number(command, "gimbal_yaw", number(command, "gimbal_yaw_rate", 0.0)), -1.0, 1.0)
+    gp = clamp(
+        number(command, "gimbal_pitch", number(command, "gimbal_pitch_rate", 0.0)),
+        -MAX_GIMBAL_SPEED,
+        MAX_GIMBAL_SPEED,
+    )
+    gy = clamp(
+        number(command, "gimbal_yaw", number(command, "gimbal_yaw_rate", 0.0)),
+        -MAX_GIMBAL_SPEED,
+        MAX_GIMBAL_SPEED,
+    )
     return safe_call(
         gimbal_ctrl.rotate_with_speed,
-        int(gy * MAX_GIMBAL_SPEED),
-        int(gp * MAX_GIMBAL_SPEED),
+        int(gy),
+        int(gp),
     )
 
 
@@ -624,7 +644,20 @@ def store_incoming(data, source, state, json_module, time_module):
             return
         if command_seq:
             state["last_command_seq"] = command_seq
-        state["incoming_commands"].append(incoming)
+        motion_only = (
+            has_motion_fields(incoming)
+            and not incoming.get("stop", False)
+            and not incoming.get("led", False)
+            and not incoming.get("fire", False)
+            and "module" not in incoming
+            and "mode" not in incoming
+        )
+        if motion_only:
+            # Velocity commands describe the latest desired state. Retaining
+            # every intermediate packet creates seconds of control lag.
+            state["latest_motion_command"] = incoming
+        else:
+            state["incoming_commands"].append(incoming)
     finally:
         lock.release()
     state["command_event"].set()
@@ -664,13 +697,19 @@ def control_commands(state, time_module):
                 if command_head >= 64 and command_head * 2 >= len(state["incoming_commands"]):
                     state["incoming_commands"] = state["incoming_commands"][command_head:]
                     state["incoming_command_head"] = 0
+            elif state["latest_motion_command"] is not None:
+                command = state["latest_motion_command"]
+                state["latest_motion_command"] = None
         finally:
             lock.release()
         if command is not None:
             apply_command(command, time_module)
         lock.acquire()
         try:
-            more_commands = state["incoming_command_head"] < len(state["incoming_commands"])
+            more_commands = (
+                state["incoming_command_head"] < len(state["incoming_commands"])
+                or state["latest_motion_command"] is not None
+            )
         finally:
             lock.release()
         if more_commands:
@@ -750,6 +789,7 @@ def start():
             "incoming_lock": thread_module.allocate_lock(),
             "incoming_commands": [],
             "incoming_command_head": 0,
+            "latest_motion_command": None,
             "command_event": threading_module.Event(),
             "running": True,
             "previous_x": None,

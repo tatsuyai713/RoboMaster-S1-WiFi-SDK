@@ -166,11 +166,16 @@ class LabBridgeTemplateTests(unittest.TestCase):
         self.assertIn("sound_detection_value(", self.source)
         self.assertIn("exposure_value(", self.source)
 
-    def test_robot_receive_queue_is_bounded_per_drain_and_strictly_ordered(self) -> None:
+    def test_robot_receive_queue_keeps_events_and_coalesces_motion(self) -> None:
         self.assertIn("while drain_count < 64:", self.source)
         self.assertIn('state["incoming_commands"].append(incoming)', self.source)
+        self.assertIn('state["latest_motion_command"] = incoming', self.source)
         self.assertIn(
             'command = state["incoming_commands"][command_head]',
+            self.source,
+        )
+        self.assertIn(
+            'command = state["latest_motion_command"]',
             self.source,
         )
         self.assertNotIn('state["incoming_commands"].pop(0)', self.source)

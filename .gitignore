@@ -20,3 +20,7 @@ build/
 *.png
 .env
 .venv*/
+install*/
+build*/
+.vscode/
+.pytest_cache/

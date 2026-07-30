@@ -41,7 +41,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--control-port", type=int, default=40923)
     parser.add_argument("--telemetry-port", type=int, default=40924)
     parser.add_argument("--control-period", type=float, default=0.02)
-    parser.add_argument("--telemetry-period", type=float, default=0.02)
+    parser.add_argument("--telemetry-period", type=float, default=0.1)
     parser.add_argument("--command-timeout", type=float, default=0.3)
     return parser.parse_args()
 

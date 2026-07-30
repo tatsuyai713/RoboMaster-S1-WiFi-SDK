@@ -14,7 +14,7 @@ from robomaster import robot
 from robomaster_s1_sdk import protocol
 from robomaster_s1_sdk.blaster import Blaster
 from robomaster_s1_sdk.camera import Camera
-from robomaster_s1_sdk.robot import Robot
+from robomaster_s1_sdk.robot import CONTROL_PAYLOADS, Robot
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -111,6 +111,7 @@ class OfficialApiContractTests(unittest.TestCase):
     def test_gimbal_button_uses_captured_velocity_command(self) -> None:
         s1 = Robot()
         sent = []
+        s1.send_control_payload = lambda payload: None
         s1.send_duss = lambda *args: sent.append(args)
         s1.gimbal.left()
         s1._send_control_frame()
@@ -118,6 +119,21 @@ class OfficialApiContractTests(unittest.TestCase):
         self.assertEqual(
             sent[0][5],
             protocol.build_gimbal_velocity_payload(0.0, 0.6),
+        )
+
+    def test_chassis_and_gimbal_commands_do_not_overwrite_each_other(self) -> None:
+        s1 = Robot()
+        chassis = []
+        gimbal = []
+        s1.send_control_payload = chassis.append
+        s1.send_duss = lambda *args: gimbal.append(args[5])
+        s1.chassis.drive_speed(x=1.5)
+        s1.gimbal.drive_speed(pitch_speed=30.0, yaw_speed=-60.0)
+        s1._send_control_frame()
+        self.assertEqual(chassis, [CONTROL_PAYLOADS["forward"]])
+        self.assertEqual(
+            gimbal,
+            [protocol.build_gimbal_velocity_payload(0.25, -0.5)],
         )
 
     def test_official_chassis_cardinals_keep_captured_payloads(self) -> None:

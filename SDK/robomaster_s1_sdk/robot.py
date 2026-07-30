@@ -78,6 +78,8 @@ class Robot:
         self._control_payload = NEUTRAL_PAYLOAD
         self._control_deadline: float | None = None
         self._control_sequence: deque[bytes] = deque(maxlen=128)
+        self._gimbal_name = "gimbal_stop"
+        self._gimbal_payload = protocol.build_gimbal_velocity_payload(0.0, 0.0)
         self.gimbal_pitch_sensitivity = 40
         self.gimbal_yaw_sensitivity = 50
         self._mode_lock = threading.RLock()
@@ -388,6 +390,9 @@ class Robot:
 
     def set_control_action(self, name: str, timeout: float | None = None) -> None:
         with self._lock:
+            if name.startswith("gimbal_"):
+                self._gimbal_name = name
+                return
             self._control_name = name
             self._control_payload = CONTROL_PAYLOADS.get(name, NEUTRAL_PAYLOAD)
             self._control_deadline = None if timeout is None else time.monotonic() + max(0.02, timeout)
@@ -399,9 +404,8 @@ class Robot:
             float(yaw_speed) / scale,
         )
         with self._lock:
-            self._control_name = "gimbal_velocity"
-            self._control_payload = payload
-            self._control_deadline = None
+            self._gimbal_name = "gimbal_velocity"
+            self._gimbal_payload = payload
 
     def queue_control_sequence(self, payloads: tuple[bytes, ...] | list[bytes]) -> None:
         with self._lock:
@@ -423,6 +427,9 @@ class Robot:
             self._control_payload = NEUTRAL_PAYLOAD
             self._control_deadline = None
             self._control_sequence.clear()
+            self._gimbal_name = "gimbal_stop"
+            self._gimbal_payload = protocol.build_gimbal_velocity_payload(
+                0.0, 0.0)
 
     def _send_named(self, name: str) -> None:
         sender, receiver, attr, cmdset, cmdid, payload_hex = DUSS_ACTIONS[name]
@@ -569,19 +576,23 @@ class Robot:
             else:
                 payload = self._control_payload
                 control_name = self._control_name
-                pitch_sensitivity = self.gimbal_pitch_sensitivity
-                yaw_sensitivity = self.gimbal_yaw_sensitivity
                 sequence_payload = False
+            gimbal_name = self._gimbal_name
+            gimbal_payload = self._gimbal_payload
+            pitch_sensitivity = self.gimbal_pitch_sensitivity
+            yaw_sensitivity = self.gimbal_yaw_sensitivity
 
         if sequence_payload or not control_name:
             self.send_control_payload(payload)
-            return
-
-        if control_name in {"forward", "back", "left", "right"}:
+        elif control_name in {"forward", "back", "left", "right"}:
             self.send_control_payload(CONTROL_PAYLOADS[control_name])
-            return
+        else:
+            self.send_control_payload(NEUTRAL_PAYLOAD)
 
-        if control_name in {"gimbal_left", "gimbal_right", "gimbal_up", "gimbal_down", "gimbal_stop"}:
+        if gimbal_name in {
+            "gimbal_left", "gimbal_right", "gimbal_up", "gimbal_down",
+            "gimbal_stop"
+        }:
             pitch_gain = max(0.0, pitch_sensitivity / 50.0)
             yaw_gain = max(0.0, yaw_sensitivity / 50.0)
             vectors = {
@@ -591,20 +602,10 @@ class Robot:
                 "gimbal_down": (-0.6 * pitch_gain, 0.0),
                 "gimbal_stop": (0.0, 0.0),
             }
-            pitch, yaw = vectors[control_name]
-            self.send_duss(0x02, 0x04, 0x00, 0x04, 0x69, protocol.build_gimbal_velocity_payload(pitch, yaw))
-            return
-
-        if control_name == "gimbal_velocity":
-            self.send_duss(0x02, 0x04, 0x00, 0x04, 0x69, payload)
-            return
-
-        if control_name == "stop":
-            self.send_control_payload(NEUTRAL_PAYLOAD)
-            self.send_duss(0x02, 0x04, 0x00, 0x04, 0x69, protocol.build_gimbal_velocity_payload(0.0, 0.0))
-            return
-
-        self.send_control_payload(NEUTRAL_PAYLOAD)
+            pitch, yaw = vectors[gimbal_name]
+            gimbal_payload = protocol.build_gimbal_velocity_payload(pitch, yaw)
+        self.send_duss(
+            0x02, 0x04, 0x00, 0x04, 0x69, gimbal_payload)
 
     def send_audio_block(self, audio: bytes, block_index: int) -> int:
         payload = (

@@ -44,9 +44,9 @@ class _Bridge:
 class _ComponentRobot:
     def __init__(self) -> None:
         self.config = SimpleNamespace(
-            max_chassis_speed=1.0,
-            max_chassis_yaw_speed=120.0,
-            max_gimbal_speed=120.0,
+            max_chassis_speed=3.5,
+            max_chassis_yaw_speed=600.0,
+            max_gimbal_speed=540.0,
         )
         self.bridge = _Bridge()
         self.command = {
@@ -82,6 +82,25 @@ class _ComponentRobot:
 
 
 class MotionStateTests(unittest.TestCase):
+    def test_motion_components_preserve_physical_speed_units(self) -> None:
+        robot = _ComponentRobot()
+        chassis = Chassis(robot)
+        gimbal = Gimbal(robot)
+
+        chassis.drive_speed(x=0.5, y=-0.25, z=90.0)
+        gimbal.drive_speed(pitch_speed=-45.0, yaw_speed=120.0)
+
+        self.assertEqual(
+            robot.command,
+            {
+                "x": 0.5,
+                "y": -0.25,
+                "z": 90.0,
+                "gimbal_pitch": -45.0,
+                "gimbal_yaw": 120.0,
+            },
+        )
+
     def test_bridge_commands_are_queued_once_and_never_discarded(self) -> None:
         bridge = LabBridge("127.0.0.1")
         bridge._tx_command_queue = queue.Queue()
@@ -236,7 +255,7 @@ class MotionStateTests(unittest.TestCase):
             },
         )
 
-    def test_update_command_sends_only_supplied_chassis_component_once(self) -> None:
+    def test_update_command_sends_complete_latest_motion_snapshot(self) -> None:
         robot = object.__new__(Robot)
         robot._command = {
             "x": 0.4,
@@ -246,13 +265,20 @@ class MotionStateTests(unittest.TestCase):
             "gimbal_yaw": 0.0,
         }
         robot._command_lock = threading.RLock()
+        robot._last_sent_command = None
         robot.bridge = _Bridge()
 
         self.assertTrue(robot.update_command(x=0.4, y=0.0, z=0.0))
 
         self.assertEqual(
             robot.bridge.commands,
-            [{"x": 0.4, "y": 0.0, "z": 0.0}],
+            [{
+                "x": 0.4,
+                "y": 0.0,
+                "z": 0.0,
+                "gimbal_pitch": 0.0,
+                "gimbal_yaw": 0.0,
+            }],
         )
 
     def test_telemetry_getters_follow_official_subscriptions(self) -> None:
@@ -273,7 +299,7 @@ class MotionStateTests(unittest.TestCase):
         self.assertTrue(chassis.unsub_velocity())
         self.assertNotIn("chassis:velocity", robot.telemetry_requests)
 
-    def test_chassis_update_does_not_resend_old_gimbal_state(self) -> None:
+    def test_chassis_update_preserves_current_gimbal_state(self) -> None:
         robot = object.__new__(Robot)
         robot._command = {
             "x": 0.0,
@@ -283,6 +309,7 @@ class MotionStateTests(unittest.TestCase):
             "gimbal_yaw": 0.0,
         }
         robot._command_lock = threading.RLock()
+        robot._last_sent_command = None
         robot.bridge = _Bridge()
 
         self.assertTrue(robot.update_command(gimbal_yaw=0.5, gimbal_pitch=0.0))
@@ -291,10 +318,40 @@ class MotionStateTests(unittest.TestCase):
         self.assertEqual(
             robot.bridge.commands,
             [
-                {"gimbal_yaw": 0.5, "gimbal_pitch": 0.0},
-                {"x": 0.3, "y": 0.0, "z": 0.0},
+                {
+                    "x": 0.0,
+                    "y": 0.0,
+                    "z": 0.0,
+                    "gimbal_pitch": 0.0,
+                    "gimbal_yaw": 0.5,
+                },
+                {
+                    "x": 0.3,
+                    "y": 0.0,
+                    "z": 0.0,
+                    "gimbal_pitch": 0.0,
+                    "gimbal_yaw": 0.5,
+                },
             ],
         )
+
+    def test_repeated_motion_state_is_not_resent(self) -> None:
+        robot = object.__new__(Robot)
+        robot._command = {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "gimbal_pitch": 0.0,
+            "gimbal_yaw": 0.0,
+        }
+        robot._command_lock = threading.RLock()
+        robot._last_sent_command = None
+        robot.bridge = _Bridge()
+
+        self.assertTrue(robot.update_command(x=0.3))
+        self.assertTrue(robot.update_command(x=0.3))
+
+        self.assertEqual(len(robot.bridge.commands), 1)
 
     def test_partial_telemetry_packets_keep_complete_callback_values(self) -> None:
         robot = object.__new__(Robot)

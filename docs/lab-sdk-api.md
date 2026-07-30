@@ -98,6 +98,10 @@ s1.start_lab_bridge()
 | Host API | 状態 | 機体側mapping |
 |---|---:|---|
 | `drive_speed(pitch_speed, yaw_speed)` | 対応 | `rotate_with_speed(yaw, pitch)` |
+
+速度は正規化せず物理単位のまま転送します。Chassisの`x`と`y`はm/s、`z`は
+deg/sです。ROS 2 driverは`Twist.angular.z`だけをrad/sからdeg/sへ変換します。
+Gimbal速度もROS 2のrad/sからdeg/sへ一度だけ変換し、Lab APIへ渡します。
 | `recenter(pitch_speed, yaw_speed)` | 部分対応 | `recenter()` |
 | `move(pitch, yaw, ...)` | 部分対応 | 相対角度command |
 | `moveto(pitch, yaw, ...)` | 部分対応 | `angle_ctrl()` |

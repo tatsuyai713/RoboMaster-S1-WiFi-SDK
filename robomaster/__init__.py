@@ -41,8 +41,15 @@ from . import (  # noqa: E402
 
 logger = logging.getLogger("sdk")
 _selected_root_name = _selected_package_path.parent.name
-IS_LAB_SDK = _selected_root_name == "LAB-SDK"
-IS_S1_WIFI_SDK = _selected_root_name == "SDK"
+_selected_root = _selected_package_path.parent
+IS_LAB_SDK = (
+    _selected_root_name == "LAB-SDK"
+    or (_selected_root / "robomaster_lab_sdk").exists()
+)
+IS_S1_WIFI_SDK = (
+    _selected_root_name == "SDK"
+    or (_selected_root / "robomaster_s1_sdk").exists()
+)
 
 __all__ = [
     "action",

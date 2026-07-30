@@ -178,9 +178,9 @@ s1 = robot.Robot(config=config, appid="b6359877")
 | `control_port` | `40923` | Hostから機体へのcommand UDP |
 | `telemetry_port` | `40924` | 機体からHostへのtelemetry UDP |
 | `telemetry_period_sec` | `0.02` | telemetry目標上限周期 |
-| `max_chassis_speed` | `1.0` | chassis並進上限m/s |
-| `max_chassis_yaw_speed` | `120.0` | chassis旋回上限deg/s |
-| `max_gimbal_speed` | `120.0` | gimbal速度上限deg/s |
+| `max_chassis_speed` | `3.5` | chassis並進上限m/s |
+| `max_chassis_yaw_speed` | `600.0` | chassis旋回上限deg/s |
+| `max_gimbal_speed` | `540.0` | gimbal速度上限deg/s |
 | `lab_mode_settle_sec` | `1.0` | Lab mode command間の安定待ち |
 | `upload_settle_sec` | `0.5` | FTP完了後の安定待ち |
 | `program_start_settle_sec` | `1.0` | program start後の初期待ち |
