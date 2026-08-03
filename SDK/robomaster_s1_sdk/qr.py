@@ -5,10 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-KEYSTREAM = bytes.fromhex(
-    "9b10a51e972c813af348fdb60fa419922b80358e279c11aa03b80da6"
-)
-MAGIC = bytes.fromhex("ca6c")
+COUNTRY_CODE = b"CN"
+INITIAL_ENCRYPTION_KEY = 0x07
 HEADER8_APPID_MASK = bytes.fromhex("71ca63d86dc67f34")
 DEFAULT_BOX_SIZE = 12
 DEFAULT_BORDER = 4
@@ -24,26 +22,37 @@ class WiFiQrData:
     qr_text: str
 
 
-def utf8_continuation_count(data: bytes) -> int:
-    return sum(1 for byte in data if (byte & 0xC0) == 0x80)
+def simple_encrypt(data: bytes) -> bytes:
+    """Apply the symmetric byte transform used by DJI's QR protocol."""
+    key = INITIAL_ENCRYPTION_KEY
+    encrypted = bytearray(len(data))
+    for index, value in enumerate(data):
+        encrypted[index] = (value ^ key) & 0xFF
+        key = (key + 7) ^ 0xB2
+    return bytes(encrypted)
 
 
 def calc_ssid_length_field(ssid_bytes: bytes) -> int:
-    return len(ssid_bytes) + utf8_continuation_count(ssid_bytes) + 1
+    return len(ssid_bytes)
 
 
 def calc_length_header_auto(ssid_bytes: bytes, password_bytes: bytes) -> bytes:
-    value = 0xBC00 + calc_ssid_length_field(ssid_bytes) + (len(password_bytes) << 6)
-    return value.to_bytes(2, "little")
+    ssid_length = calc_ssid_length_field(ssid_bytes)
+    password_length = len(password_bytes)
+    if ssid_length > 0x3F:
+        raise ValueError("SSID must be at most 63 UTF-8 bytes")
+    if password_length > 0x1F:
+        raise ValueError(
+            "password must be at most 31 UTF-8 bytes for the RoboMaster QR protocol"
+        )
+    metadata = ssid_length | (password_length << 6)
+    return simple_encrypt(metadata.to_bytes(2, "little"))
 
 
 def xor_body(ssid: str, password: str) -> bytes:
     plain = (ssid + password).encode("utf-8")
-    if len(plain) > len(KEYSTREAM):
-        raise ValueError(
-            f"SSID+Password is {len(plain)} bytes, but the known QR keystream is {len(KEYSTREAM)} bytes."
-        )
-    return bytes(value ^ key for value, key in zip(plain, KEYSTREAM))
+    prefix = b"\x00" * 12
+    return simple_encrypt(prefix + plain)[len(prefix):]
 
 
 def normalize_header8_hex(header8: str) -> str:
@@ -77,11 +86,25 @@ def decode_appid_from_header8(header8: str) -> str:
 
 
 def make_payload(ssid: str, password: str, header8: str) -> bytes:
-    header8_bytes = bytes.fromhex(normalize_header8_hex(header8))
+    encrypted_appid = bytes.fromhex(normalize_header8_hex(header8))
+    appid = bytes(
+        value ^ mask
+        for value, mask in zip(encrypted_appid, HEADER8_APPID_MASK)
+    )
     ssid_bytes = ssid.encode("utf-8")
     password_bytes = password.encode("utf-8")
-    length_header = calc_length_header_auto(ssid_bytes, password_bytes)
-    return length_header + header8_bytes + MAGIC + xor_body(ssid, password)
+    if not ssid_bytes:
+        raise ValueError("SSID must not be empty")
+    calc_length_header_auto(ssid_bytes, password_bytes)
+    metadata = len(ssid_bytes) | (len(password_bytes) << 6)
+    raw = (
+        metadata.to_bytes(2, "little")
+        + appid
+        + COUNTRY_CODE
+        + ssid_bytes
+        + password_bytes
+    )
+    return simple_encrypt(raw)
 
 
 def payload_to_qr_text(payload: bytes) -> str:

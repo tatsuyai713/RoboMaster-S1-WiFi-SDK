@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-RoboMaster S1系と思われる独自Wi-Fi QR Generator（解析ベース・簡略版）
+RoboMaster S1 Wi-Fi QR Generator
 
 確認済み構造:
   payload = length_header(2)
           + header8(8)              # AppID ASCII 8byte XOR HEADER8_APPID_MASK
           + magic(2)                # ca 6c
-          + xor((SSID + PASSWORD).encode("utf-8"), keystream)
+          + encrypt((SSID + PASSWORD).encode("utf-8"))
 
 確認済み:
   - AppID は header8 に固定XORマスクで含まれる
   - SSID=WirelessLAN の長さヘッダは本スクリプトの auto で一致
-  - SSID/Password本文は固定XORキーストリームで難読化
+  - payload全体はDJI SDK互換の更新式XORで難読化
   - header8 はQRサンプルの header[2:10] に入る8byte値
   - Tatsuya’s iPhone / tatsuya713 -> len-header = 95be
 
@@ -54,65 +54,50 @@ except ImportError:
     ImageTk = None
 
 
-# これまでのサンプルから逆算できているキーストリーム。
-# 先頭 11byte: "WirelessLAN" 用
-# その後: password/長いSSID用として確認済み範囲
-KEYSTREAM = bytes.fromhex(
-    "9b 10 a5 1e 97 2c 81 3a f3 48 fd "
-    "b6 0f a4 19 92 2b 80 35 8e 27 "
-    "9c 11 aa 03 b8 0d a6"
-)
-
-MAGIC = bytes.fromhex("ca6c")
+COUNTRY_CODE = b"CN"
+INITIAL_ENCRYPTION_KEY = 0x07
 HEADER8_APPID_MASK = bytes.fromhex("71ca63d86dc67f34")
 DEFAULT_BOX_SIZE = 12
 DEFAULT_BORDER = 4
 
 
-def utf8_continuation_count(data: bytes) -> int:
-    """UTF-8 continuation byte: 10xxxxxx, i.e. 0x80..0xbf."""
-    return sum(1 for byte in data if (byte & 0xC0) == 0x80)
+def simple_encrypt(data: bytes) -> bytes:
+    """DJI QRプロトコルで使われる対称byte変換。"""
+    key = INITIAL_ENCRYPTION_KEY
+    encrypted = bytearray(len(data))
+    for index, value in enumerate(data):
+        encrypted[index] = (value ^ key) & 0xFF
+        key = (key + 7) ^ 0xB2
+    return bytes(encrypted)
 
 
 def calc_ssid_length_field(ssid_bytes: bytes) -> int:
     """
     HeaderのSSID長フィールド相当を推定。
 
-    ASCIIのみなら len(ssid_bytes) + 1。
-    U+2019 を含む既知QRでは UTF-8 continuation byte 数も加算すると一致する。
+    プロトコル上の長さは文字数ではなくUTF-8 byte数。
     """
-    return len(ssid_bytes) + utf8_continuation_count(ssid_bytes) + 1
+    return len(ssid_bytes)
 
 
 def calc_length_header_auto(ssid_bytes: bytes, password_bytes: bytes) -> bytes:
     """
-    解析で確認できた長さヘッダの推定式。
-
-    WirelessLAN では以下と一致:
-      pass len 1  -> 4c bc
-      pass len 2  -> 8c bc
-      pass len 5  -> 4c bd
-      pass len 10 -> 8c be
-
-    Tatsuya’s iPhone では以下と一致:
-      pass len 10 -> 95 be
-
-    little-endian 16bit:
-      value = 0xbc00 + ssid_length_field + 0x40 * Password長
+    metadataをlittle-endian 16bitでpackし、QR暗号化を適用する。
     """
-    value = 0xBC00 + calc_ssid_length_field(ssid_bytes) + (len(password_bytes) << 6)
-    return value.to_bytes(2, "little")
+    ssid_length = calc_ssid_length_field(ssid_bytes)
+    password_length = len(password_bytes)
+    if ssid_length > 0x3F:
+        raise ValueError("SSIDはUTF-8で63 bytes以下にしてください。")
+    if password_length > 0x1F:
+        raise ValueError("RoboMaster QRのPasswordはUTF-8で31 bytes以下にしてください。")
+    metadata = ssid_length | (password_length << 6)
+    return simple_encrypt(metadata.to_bytes(2, "little"))
 
 
 def xor_body(ssid: str, password: str) -> bytes:
     plain = (ssid + password).encode("utf-8")
-    if len(plain) > len(KEYSTREAM):
-        raise ValueError(
-            f"SSID+Password が {len(plain)} bytes ありますが、"
-            f"現在確認済みのキーストリームは {len(KEYSTREAM)} bytes までです。"
-            "長いSSID/Password用のサンプルを追加して KEYSTREAM を拡張してください。"
-        )
-    return bytes(p ^ k for p, k in zip(plain, KEYSTREAM))
+    prefix = b"\x00" * 12
+    return simple_encrypt(prefix + plain)[len(prefix):]
 
 
 def normalize_header8_hex(header8_hex: str) -> str:
@@ -149,10 +134,20 @@ def make_payload(
     ssid_bytes = ssid.encode("utf-8")
     password_bytes = password.encode("utf-8")
 
-    header8 = bytes.fromhex(normalize_header8_hex(header8_hex))
-    len_header = calc_length_header_auto(ssid_bytes, password_bytes)
-
-    return len_header + header8 + MAGIC + xor_body(ssid, password)
+    encrypted_appid = bytes.fromhex(normalize_header8_hex(header8_hex))
+    appid = bytes(a ^ b for a, b in zip(encrypted_appid, HEADER8_APPID_MASK))
+    if not ssid_bytes:
+        raise ValueError("SSIDは空にできません。")
+    calc_length_header_auto(ssid_bytes, password_bytes)
+    metadata = len(ssid_bytes) | (len(password_bytes) << 6)
+    raw = (
+        metadata.to_bytes(2, "little")
+        + appid
+        + COUNTRY_CODE
+        + ssid_bytes
+        + password_bytes
+    )
+    return simple_encrypt(raw)
 
 
 def payload_to_qr_text(payload: bytes) -> str:
@@ -193,7 +188,6 @@ def build_debug_text(ssid: str, password: str, payload: bytes) -> str:
         f"SSID chars        : {len(ssid)}",
         f"SSID utf8 bytes   : {len(ssid_bytes)}",
         f"SSID utf8 hex     : {ssid_bytes.hex()}",
-        f"SSID cont bytes   : {utf8_continuation_count(ssid_bytes)}",
         f"SSID length field : {calc_ssid_length_field(ssid_bytes)}",
         f"PASS utf8 bytes   : {len(password_bytes)}",
         f"len-header        : {payload[:2].hex()}",
@@ -421,7 +415,7 @@ class WifiQrGeneratorApp(tk.Tk):
 
 def run_cli() -> None:
     parser = argparse.ArgumentParser(
-        description="独自Wi-Fi設定QR Generator（解析ベース・簡略版）"
+        description="RoboMaster S1 Wi-Fi設定QR Generator"
     )
     parser.add_argument("--ssid", required=True, help="SSID。例: WirelessLAN / Tatsuya’s iPhone")
     parser.add_argument("--password", required=True, help="Wi-Fi password。例: tatsuya713")
