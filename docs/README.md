@@ -24,7 +24,7 @@
 
 - [SOLO SDK README](../SDK/README.md)
 - [LAB-SDK README](../LAB-SDK/README.md)
-- [ROS 2 README](../robomaster_ros/README.md)
+- [ROS 2 README](https://github.com/tatsuyai713/robomaster_ros)
 
 ## 表記
 

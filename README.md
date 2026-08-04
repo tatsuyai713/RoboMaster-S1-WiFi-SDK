@@ -1,10 +1,13 @@
-# RoboMaster S1 Wi-Fi SDK / ROS 2
+# RoboMaster S1 Wi-Fi SDK
 
-RoboMaster S1をWi-Fi経由で操作する非公式SDKです。ROS 2からシャーシ、
-ジンバル、カメラなどを扱えるほか、PS5 DualSenseまたはキーボードで操縦できます。
+RoboMaster S1をWi-Fi経由で操作する非公式Python SDKです。SOLO backendと
+LAB-SDKを提供します。ROS 2 driverは別リポジトリ
+[`robomaster_ros`](https://github.com/tatsuyai713/robomaster_ros)が親となり、
+このSDKを`robomaster_s1_wifi_sdk`サブモジュールとして参照します。
 
-このREADMEでは、UbuntuへROS 2がインストール済みの状態から、`colcon`の準備、
-ビルド、S1との接続、ドライバとテレオペレーションの起動までを順番に説明します。
+ROS 2からシャーシ、ジンバル、カメラなどを扱う手順は、ROS 2リポジトリを
+`--recurse-submodules`付きでcloneした後、そちらのREADMEを参照してください。
+以下のROS 2向け統合手順は旧構成の記録であり、新規導入には使用しないでください。
 
 > [!WARNING]
 > 本プロジェクトはDJI公式SDKではありません。初回はS1の車輪を床から浮かせ、
