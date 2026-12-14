@@ -1,6 +1,4 @@
 Log/
-lab/programs/*
-!lab/programs/LabBridge.dsp
 venv/
 _pip_downloads/
 __pycache__/
