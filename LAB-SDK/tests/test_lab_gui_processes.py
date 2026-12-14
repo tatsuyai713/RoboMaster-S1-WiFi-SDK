@@ -2,14 +2,46 @@ from __future__ import annotations
 
 import argparse
 import inspect
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import robomaster_s1_lab_app as lab_app
 
 
 class LabGuiProcessTests(unittest.TestCase):
+    def test_register_uses_selected_file_and_does_not_recreate_deleted_files(self):
+        app = lab_app.LabApp(argparse.Namespace(
+            robot_ip="", appid="b6359877", local_ip="0.0.0.0",
+            control_port=40923, telemetry_port=42024, debug=False,
+        ))
+        app.withdraw()
+        self.addCleanup(app.on_close)
+        app.robot = Mock(is_initialized=True, robot_ip="192.0.2.1")
+        app.robot.upload_python_project.return_value = "ab" * 16
+        with TemporaryDirectory() as folder, patch.object(lab_app.messagebox, "askyesno", return_value=True):
+            app.projects = lab_app.ProjectStore(Path(folder))
+            app.refresh_programs()
+            self.assertEqual(app.program_var.get(), "")
+            for name in ("LabBridge", "Other"):
+                app.projects.save(name, f"print('{name}')")
+            app.refresh_programs()
+            for name in ("Other", "LabBridge"):
+                app.program_var.set(name + ".dsp")
+                with patch.object(lab_app.threading, "Thread") as worker:
+                    app.register_program()
+                    args = worker.call_args.kwargs
+                args["target"](*args["args"])
+                app.update()
+                app.robot.upload_python_project.assert_called_with(app.projects.load(name), autonomous=True)
+                app.delete_project()
+            self.assertEqual(app.projects.names(), [])
+            self.assertEqual(app.program_var.get(), "")
+            app.robot.register_autonomous_bridge.assert_not_called()
+
     def test_gui_uses_latest_telemetry_cache_without_formatter_process(self) -> None:
         args = argparse.Namespace(
             robot_ip="",

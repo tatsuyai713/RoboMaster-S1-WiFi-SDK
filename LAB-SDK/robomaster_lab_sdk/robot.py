@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 import ftplib
+from pathlib import Path
+import queue
 import threading
 import time
 from typing import Callable
 
-from .bridge import DEFAULT_CONTROL_PORT, DEFAULT_TELEMETRY_PORT, LabBridge, LabTelemetry
+from .bridge import DEFAULT_CONTROL_PORT, DEFAULT_TELEMETRY_PORT, LabBridge, LabTelemetry, check_telemetry_port
 from .config import DEFAULT_CONFIG, LabSdkConfig
-from .program import build_lab_bridge_dsp, upload_lab_dsp
+from .program import LabProgramIdentity, build_lab_bridge_dsp, upload_lab_dsp
+from .projects import read_project, validate_source
 from .action import ImmediateAction
 from .unsupported import unsupported
 from .base import Robot as BaseRobot
@@ -387,8 +390,78 @@ class Robot:
         self.base._solo = False
         self.base._next_mode_keepalive = 0.0
 
+    def _lab_request(
+        self, cmdid: int, payload: bytes, *, accepted: tuple[bytes, ...] = (), timeout: float = 5.0
+    ) -> bytes:
+        """Wait for the matching Lab reply, including replies received during send."""
+        replies = queue.SimpleQueue()
+
+        def receive(frame):
+            if (frame["sender"], frame["receiver"], frame["cmdset"], frame["cmdid"]) == (
+                0xA9, 0x02, 0x3F, cmdid
+            ) and frame["attr"] & 0x80 and frame["header_crc_ok"]:
+                replies.put((frame["seq"], frame["payload"]))
+
+        self.base.on("duss", receive)
+        try:
+            seq = self.base.send_duss(0x02, 0xA9, 0x40, 0x3F, cmdid, payload)
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    received_seq, data = replies.get(timeout=max(0, deadline - time.monotonic()))
+                except queue.Empty:
+                    raise TimeoutError(f"No reply to Lab command 0x{cmdid:02x} (seq={seq})") from None
+                if received_seq == seq:
+                    if data not in accepted and not data.startswith(b"\x00"):
+                        raise RuntimeError(f"Lab command 0x{cmdid:02x} failed: {data.hex() or 'empty reply'}")
+                    return data
+        finally:
+            self.base.off("duss", receive)
+
+    def register_autonomous_bridge(self, path: str | Path = "lab/programs/LabBridge.dsp") -> str:
+        """Register an existing bridge file, preserving the saved source and identity."""
+        if not self.connected or self._host_bridge_started:
+            raise RuntimeError("Connect and stop the host bridge before registration")
+        check_telemetry_port(self.config.telemetry_port)
+        return self.upload_python_project(Path(path).read_bytes().decode("utf-8-sig"), autonomous=True)
+
+    def upload_python_project(self, dsp: str, *, autonomous: bool = False) -> str:
+        """Transfer a Python project without requiring the PC telemetry receiver."""
+        if not self.connected or self._host_bridge_started:
+            raise RuntimeError("Connect and stop the host bridge before uploading")
+        identity, source = read_project(dsp)
+        validate_source(source)
+        if autonomous:
+            return self._register_dsp(dsp.encode("utf-8"), identity.guid, identity.sign)
+        return self._upload_dsp(dsp, identity)
+
+    def _register_dsp(self, dsp: bytes, guid: str, sign: str) -> str:
+        identity = (guid + sign).encode("ascii")
+        if not self._lab_keepalive_thread or not self._lab_keepalive_thread.is_alive():
+            self.enter_lab()
+        self._lab_program_registered = False
+        self._last_dsp_md5 = self._last_guid = self._last_sign = ""
+        # D4 was observed for an unseen revision. D0 after FTP is insufficient
+        # evidence of registration, so verify the revision again before assigning.
+        self._lab_request(0xA3, b"\x91" + identity, accepted=(b"\xd4",))
+        self._lab_request(0xA3, b"\xcd" + guid.encode("ascii") + b"\x00\x00")
+        self._lab_request(0xA1, b"\x01\x00\x04\x00" + len(dsp).to_bytes(4, "little"))
+        digest = self._transfer_dsp(dsp)
+        self._lab_request(0xA2, b"\x01\x00" + bytes.fromhex(digest), accepted=(b"\xd0",))
+        time.sleep(self.config.upload_settle_sec)
+        for marker in (0x01, 0xA8):
+            reply = self._lab_request(0xA3, bytes([marker]) + identity)
+            if reply != b"\x00":
+                raise RuntimeError(f"Unexpected registration reply for 0x{marker:02x}: {reply.hex()}")
+        return digest
+
     def upload_lab_bridge(self) -> str:
+        check_telemetry_port(self.config.telemetry_port)
         dsp, identity = build_lab_bridge_dsp(config=self.config)
+        return self._upload_dsp(dsp, identity)
+
+    def _upload_dsp(self, dsp: str, identity: LabProgramIdentity) -> str:
+        self._last_dsp_md5 = ""
         self._last_guid = identity.guid
         self._last_sign = identity.sign
         self._last_full_marker = identity.full_marker
@@ -403,11 +476,15 @@ class Robot:
         time.sleep(0.02)
         self._send_lab_upload_size(upload_size)
         time.sleep(0.02)
+        self._last_dsp_md5 = self._transfer_dsp(dsp)
+        time.sleep(self.config.upload_settle_sec)
+        return self._last_dsp_md5
+
+    def _transfer_dsp(self, dsp: str | bytes) -> str:
         deadline = time.monotonic() + self.config.upload_retry_timeout_sec
         while True:
             try:
-                self._last_dsp_md5 = upload_lab_dsp(self.robot_ip, dsp)
-                break
+                return upload_lab_dsp(self.robot_ip, dsp)
             except (OSError, EOFError, ftplib.Error):
                 if time.monotonic() >= deadline:
                     raise
@@ -417,10 +494,8 @@ class Robot:
                         max(0.0, deadline - time.monotonic()),
                     )
                 )
-        time.sleep(self.config.upload_settle_sec)
-        return self._last_dsp_md5
 
-    def start_lab_bridge(self) -> None:
+    def start_lab_bridge(self, *, externally_started: bool = False) -> None:
         if self._host_bridge_started:
             return
         with self._command_lock:
@@ -433,6 +508,9 @@ class Robot:
         try:
             self._wait_for_lab_bridge()
         except Exception:
+            if externally_started:
+                # The PC does not own the program started with the hardware button.
+                raise
             try:
                 self._stop_lab_program()
             except Exception:

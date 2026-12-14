@@ -6,7 +6,7 @@ import socket
 import time
 import unittest
 
-from robomaster_lab_sdk.bridge import LabBridge
+from robomaster_lab_sdk.bridge import LabBridge, check_telemetry_port
 
 
 def free_udp_port() -> int:
@@ -18,6 +18,15 @@ def free_udp_port() -> int:
 
 
 class HostProcessBridgeTests(unittest.TestCase):
+    def test_telemetry_check_detects_conflict_and_releases_probe(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            port = receiver.getsockname()[1]
+            with self.assertRaisesRegex(RuntimeError, f"Telemetry UDP 127.0.0.1:{port}"):
+                check_telemetry_port(port, "127.0.0.1")
+        check_telemetry_port(port, "127.0.0.1")
+        check_telemetry_port(port, "127.0.0.1")
+
     def test_tx_and_rx_use_separate_processes_and_command_is_sent_once(self) -> None:
         control_receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         control_receiver.bind(("127.0.0.1", 0))

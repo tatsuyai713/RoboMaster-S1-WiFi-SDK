@@ -63,10 +63,12 @@ s1.start_lab_bridge()
 |---|---|
 | `enter_lab()` | Lab modeへ遷移 |
 | `upload_lab_bridge()` | 現設定からDSPを生成・FTP転送しMD5を返す |
+| `upload_python_project(dsp, *, autonomous=False)` | Python DSPのXML文字列を受け取り、通常転送または自律登録を行う。`True` は機体の割り当てを上書きする。戻り値はMD5 |
+| `register_autonomous_bridge()` | 指定ファイル（既定は作業ディレクトリからの相対パス `lab/programs/LabBridge.dsp`）を転送し、本体ボタンに割り当ててMD5を返す。既存の割り当てを上書きする。起動は本体で行う |
 | `start_lab_program(dsp_md5_hex=None)` | 登録・起動、または登録済みprogramを再起動 |
 | `stop_lab_program()` | 機体programを停止 |
 | `exit_lab()` | 通常状態へ戻す |
-| `start_lab_bridge()` | Host I/Oを開始しtelemetry確認・arm |
+| `start_lab_bridge(*, externally_started=False)` | PC側の通信を開始しテレメトリを確認する。本体ボタンで起動した場合は `True` を指定し、接続失敗時のプログラム停止要求を抑止する |
 | `stop_lab_bridge()` | stop送信後にHost I/Oを閉じる |
 | `on("telemetry", callback)` | raw `LabTelemetry`受信 |
 

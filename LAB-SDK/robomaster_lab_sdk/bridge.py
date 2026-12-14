@@ -117,19 +117,39 @@ def _tx_process_main(
             sock.close()
 
 
-def _rx_process_main(listen_ip: str, telemetry_port: int, rx_queue, status_queue, stop_event, debug: bool) -> None:  # noqa: ANN001
-    sock = None
+def _open_telemetry_socket(listen_ip: str, telemetry_port: int) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except (AttributeError, OSError):
-            pass
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        # Sharing the port can silently route telemetry to another bridge.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
         sock.bind((listen_ip or "0.0.0.0", telemetry_port))
         sock.settimeout(0.1)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def check_telemetry_port(port: int, listen_ip: str = "0.0.0.0") -> None:
+    if not 1024 <= port <= 65535:
+        raise ValueError("Telemetry UDP must be in 1024..65535")
+    try:
+        with _open_telemetry_socket(listen_ip, port):
+            pass
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot listen on Telemetry UDP {listen_ip}:{port}. {exc}\n"
+            "Close other receivers or change Telemetry UDP before Connect. "
+            "Changing ports requires uploading or registering the bridge again."
+        ) from exc
+
+
+def _rx_process_main(listen_ip: str, telemetry_port: int, rx_queue, status_queue, stop_event, debug: bool) -> None:  # noqa: ANN001
+    sock = None
+    try:
+        sock = _open_telemetry_socket(listen_ip, telemetry_port)
         _put_latest(status_queue, ("rx-start", None))
         while not stop_event.is_set():
             try:
@@ -142,7 +162,7 @@ def _rx_process_main(listen_ip: str, telemetry_port: int, rx_queue, status_queue
                 print(f"[lab-rx] {addr[0]}:{addr[1]} {payload[:160]!r}")
             _put_latest(rx_queue, (payload, addr))
     except Exception as exc:
-        _put_latest(status_queue, ("rx-fatal", repr(exc)))
+        _put_latest(status_queue, ("rx-fatal", f"Telemetry UDP {listen_ip}:{telemetry_port}: {exc}"))
     finally:
         if sock is not None:
             sock.close()

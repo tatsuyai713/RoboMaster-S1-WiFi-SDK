@@ -1,5 +1,15 @@
 # Labライフサイクル
 
+## 本体ボタンでブリッジを起動する
+
+初回は純正アプリを終了してから `robomaster_s1_lab_app.py` を開き、UDPポートを設定して **Connect → Register Autonomous** を選びます。上書き確認に表示された機体を確認してください。ブリッジを登録する場合は、Program欄で「LabBridge.dsp」を選択します。自律版には発射処理を含めていません。
+
+登録応答を確認したら、本体側面のボタンを押して **Start Bridge** を選びます。次回からは同じUDPポートで **Connect → 本体ボタン → Start Bridge** の順に操作します。登録後にポートや機体側コードを変更した場合は再登録してください。信頼できるネットワークで使用してください。
+
+配布ファイルに合わせて `telemetry_port=42024` を指定します。リポジトリのルートでSDKを使う場合は接続後に `s1.register_autonomous_bridge()` を一度呼びます。必要に応じてLabモードに入り、DSPを転送して登録します。戻り値は転送したDSPのMD5です。本体ボタンで起動した後は `s1.start_lab_bridge(externally_started=True)` で接続します。テレメトリ待ちがタイムアウトした場合、本体プログラムの停止要求は送りません。
+
+純正アプリの通信では、転送後のMD5送信に対して `D0` が返りました。SDKはこの応答だけで登録成功とせず、同じGUIDとsignの照合と登録の両方で `00` を確認します。画面の「Registration acknowledged」は登録要求への応答を示します。機体側の起動は **Start Bridge** でテレメトリ受信を確認して判定します。
+
 ## 1. 基本原則
 
 LAB-SDKの状態は、接続、Lab mode、機体program、Host bridgeの4層です。各層を個別に開始・停止します。

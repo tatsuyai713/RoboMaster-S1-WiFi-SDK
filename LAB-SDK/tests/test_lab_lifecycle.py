@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from robomaster_lab_sdk.config import LabSdkConfig
+from robomaster_lab_sdk.projects import ProjectStore
 from robomaster_lab_sdk.robot import Robot
 
 
@@ -82,6 +87,107 @@ def zero_delay_config(**values) -> LabSdkConfig:  # noqa: ANN003
 
 
 class LabLifecycleTests(unittest.TestCase):
+    def saved_bridge(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = ProjectStore(Path(directory.name))
+        store.save("LabBridge", 'COMMAND_PORT = 41000\nprint("test")\n')
+        return store.path("LabBridge")
+
+    def test_busy_port_blocks_registration_before_entering_lab(self) -> None:
+        robot = Robot(config=zero_delay_config())
+        robot.base = Mock(connected=True)
+        robot.enter_lab = Mock()
+        with patch("robomaster_lab_sdk.robot.check_telemetry_port", side_effect=RuntimeError("busy")):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                robot.register_autonomous_bridge()
+        robot.enter_lab.assert_not_called()
+        robot.base.send_duss.assert_not_called()
+
+    @patch("robomaster_lab_sdk.robot.check_telemetry_port", Mock())
+    def test_register_autonomous_bridge_replays_lab_responses_without_start(self) -> None:
+        robot = Robot(config=zero_delay_config(), control_port=41000)
+        robot.base = Mock(connected=True)
+        robot.enter_lab = Mock()
+        requests = []
+        replies = iter(("d4", "0000", "000517a8c01500", "d0", "00", "00"))
+
+        def send(sender, receiver, attr, cmdset, cmdid, payload):
+            self.assertEqual((sender, receiver, attr, cmdset), (2, 0xA9, 0x40, 0x3F))
+            requests.append((cmdid, payload))
+            callback = robot.base.on.call_args.args[1]
+            callback(dict(sender=receiver, receiver=sender, cmdset=cmdset, cmdid=cmdid,
+                          attr=0x80, seq=len(requests), header_crc_ok=True,
+                          payload=bytes.fromhex(next(replies))))
+            return len(requests)
+
+        robot.base.send_duss.side_effect = send
+        with patch("robomaster_lab_sdk.robot.upload_lab_dsp",
+                   side_effect=lambda ip, dsp: hashlib.md5(dsp).hexdigest()) as ftp:
+            path = self.saved_bridge()
+            digest = robot.register_autonomous_bridge(path)
+        robot.enter_lab.assert_called_once()
+        ftp.assert_called_once()
+        dsp = ftp.call_args.args[1]
+        self.assertEqual(dsp, path.read_bytes())
+        root = ET.fromstring(dsp)
+        code = root.findtext("code/python_code")
+        compile(code, "Lab Bridge", "exec")
+        self.assertIn("COMMAND_PORT = 41000", code)
+        self.assertNotIn("fire_once", code)
+        guid = root.findtext("attribute/guid").encode()
+        identity = guid + root.findtext("attribute/sign").encode()
+        self.assertEqual(requests, [
+            (0xA3, b"\x91" + identity),
+            (0xA3, b"\xcd" + guid + bytes(2)),
+            (0xA1, bytes.fromhex("01000400") + len(dsp).to_bytes(4, "little")),
+            (0xA2, b"\x01\x00" + bytes.fromhex(digest)),
+            (0xA3, b"\x01" + identity),
+            (0xA3, b"\xa8" + identity),
+        ])
+        self.assertFalse(robot._lab_program_registered)
+        self.assertFalse(robot._last_dsp_md5)
+
+    @patch("robomaster_lab_sdk.robot.check_telemetry_port", Mock())
+    def test_unverified_revision_is_not_assigned(self) -> None:
+        robot = Robot(config=zero_delay_config())
+        robot.base = Mock(connected=True)
+        robot._lab_keepalive_thread = Mock()
+        robot._transfer_dsp = Mock(return_value="ab" * 16)
+        robot._lab_request = Mock(side_effect=[b"\xd4", bytes(2), bytes(1), b"\xd0", b"\x00\xff"])
+        with self.assertRaisesRegex(RuntimeError, "registration reply"):
+            robot.register_autonomous_bridge(self.saved_bridge())
+        self.assertEqual(robot._lab_request.call_count, 5)
+
+    def test_lab_reply_matches_sequence_and_command_even_during_send(self) -> None:
+        robot = Robot(config=zero_delay_config())
+        base = robot.base
+
+        def send(*args):
+            reply = dict(sender=0xA9, receiver=2, attr=0x80, cmdset=0x3F,
+                         cmdid=0xA3, seq=17, header_crc_ok=True, payload=b"\x00")
+            base._emit("duss", dict(reply, seq=16, payload=b"\xff"))
+            base._emit("duss", dict(reply, cmdid=0xA1, payload=b"\xff"))
+            base._emit("duss", reply)
+            return 17
+
+        base.send_duss = send
+        self.assertEqual(robot._lab_request(0xA3, b"test"), b"\x00")
+        self.assertFalse(base._callbacks["duss"])
+        base.send_duss = Mock(return_value=18)
+        with self.assertRaises(TimeoutError):
+            robot._lab_request(0xA3, b"test", timeout=0)
+        self.assertFalse(base._callbacks["duss"])
+
+    def test_external_bridge_timeout_does_not_stop_robot_program(self) -> None:
+        robot = Robot(config=zero_delay_config())
+        robot.bridge = Mock(worker_pids={}, wait_for_telemetry=Mock(return_value=False))
+        robot._stop_lab_program = Mock()
+        with self.assertRaises(TimeoutError):
+            robot.start_lab_bridge(externally_started=True)
+        robot._stop_lab_program.assert_not_called()
+        robot.bridge.close.assert_called_once()
+
     def test_robot_requires_matching_session_telemetry(self) -> None:
         robot = Robot(config=zero_delay_config())
         self.assertTrue(robot.bridge.require_session_id)
@@ -156,6 +262,7 @@ class LabLifecycleTests(unittest.TestCase):
         self.assertEqual(calls[3], "keepalive-start")
         self.assertEqual(robot.base._next_mode_keepalive, float("inf"))
 
+    @patch("robomaster_lab_sdk.robot.check_telemetry_port", Mock())
     def test_upload_always_sends_prepare_metadata_and_size(self) -> None:
         calls = []
         robot = Robot(config=zero_delay_config())

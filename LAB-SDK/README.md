@@ -28,10 +28,26 @@ python -m pip install "./LAB-SDK[media]"
 
 LAB-SDKはSOLO `SDK/`へ依存せず、AppID、DUSS、media用の基礎transportを自身に含みます。両方が同名の`robomaster` packageを持つため、同一virtualenvへ同時にインストールしないでください。
 
-## 最小例
+## 本体ボタンから起動する
+
+配布ファイル `lab/programs/LabBridge.dsp` は制御UDP 40923、テレメトリUDP 42024を使います。Pythonから使う場合は `Robot(telemetry_port=42024)` を指定します。
+
+初回は [Windows・Linuxの導入手順](../README.md) に従ってLABアプリを起動し、**Connect → Register Autonomous** を選択します。確認画面で承認すると、Program欄で選択したプログラム（ブリッジの場合は LabBridge.dsp）が既存の自律プログラムに代わって本体ボタンに割り当てられます。
+
+次回からは **Connect → 本体ボタン → Start Bridge** で接続します。登録時と同じControl UDPとTelemetry UDPを指定してください。
+
+| Python API | 呼び出すタイミング |
+|---|---|
+| `s1.register_autonomous_bridge()` | 初回や設定変更時に接続後1回だけ実行。上書き確認なしで転送・照合・登録を行い、MD5を返す |
+| `s1.start_lab_bridge(externally_started=True)` | 本体ボタンで起動した後に実行。タイムアウト時に機体プログラムの停止要求を送らない |
+| `s1.stop_lab_bridge()` | PC側の通信を終了するときに実行 |
+
+登録応答と実際の起動は別々に確認します。[接続例と検証範囲](../README.md)も参照してください。
+
+## 通常のLAB起動例
 
 ```python
-from robomaster import blaster, robot
+from robomaster import robot
 
 s1 = robot.Robot(appid="b6359877", robot_ip="192.168.23.149")
 s1.initialize(conn_type="sta", proto_type="udp")
@@ -43,7 +59,6 @@ s1.start_lab_bridge()
 try:
     s1.chassis.drive_speed(x=0.2, y=0.0, z=0.0, timeout=1.0)
     s1.gimbal.drive_speed(pitch_speed=0.0, yaw_speed=20.0)
-    s1.blaster.fire(fire_type=blaster.INFRARED_FIRE, times=1)
 finally:
     s1.chassis.stop()
     s1.gimbal.drive_speed(pitch_speed=0.0, yaw_speed=0.0)
@@ -127,11 +142,11 @@ python LAB-SDK/tools/build_lab_dsp.py /tmp/custom_bridge.dsp \
 PYTHONPATH=.:LAB-SDK python robomaster_s1_lab_app.py
 ```
 
-GUIは接続、Lab遷移、DSP選択・転送、program開始、Host bridge開始を別操作として表示します。
+通常の起動順は **Connect → Enter Lab → Upload → Start → Start Bridge** です。UploadとRegister AutonomousはProgram欄の選択内容を送信します。一覧には `lab/programs/` 内のDSPだけが表示されます。LabBridge.dspも同じ手順で編集・削除できます。
 
 ## ROS 2
 
-同梱`robomaster_ros`にはLAB backendのmodule対応層がありますが、現行clientは`initialize()`だけでLabが自動起動する旧契約を前提にし、未定義の`enter_solo` keywordも渡します。`s1_lab.launch`は現行LAB-SDK lifecycleと不整合のため、検証済み起動手順としては提供しません。連携時はdriverへ接続、`enter_lab()`、upload、program start、Host bridge startと、逆順の終了処理を実装する必要があります。
+ROS 2ドライバの導入と対応状況は [robomaster_ros](https://github.com/tatsuyai713/robomaster_ros) を参照してください。LAB-SDKの `initialize()` は接続のみを行います。
 
 stock S1にないspeaker、arm、gripper、servo、ToF/UART結果などはLAB-SDK側でも未対応です。
 

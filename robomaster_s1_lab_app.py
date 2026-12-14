@@ -9,7 +9,8 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -27,6 +28,8 @@ sys.path.insert(0, selected_sdk_path)
 
 from robomaster import blaster, robot  # noqa: E402
 from robomaster_lab_sdk import gui as lab_gui  # noqa: E402
+from robomaster_lab_sdk.bridge import check_telemetry_port  # noqa: E402
+from robomaster_lab_sdk.projects import ProjectStore, read_project  # noqa: E402
 
 try:
     from PIL import Image, ImageTk
@@ -35,7 +38,6 @@ except ImportError:  # pragma: no cover - optional GUI image display
     ImageTk = None
 
 LAB_DIR = APP_DIR / "lab"
-DEFAULT_DSP_NAME = lab_gui.DEFAULT_DSP_NAME
 MAX_UI_CHASSIS_YAW_SPEED = 120.0
 MAX_UI_GIMBAL_SPEED = 120.0
 
@@ -52,6 +54,7 @@ class LabApp(tk.Tk):
         self.video_job: str | None = None
         self.closing = False
         self.connecting = False
+        self.uploading = False
         self.program_starting = False
         self.program_running = False
         self.lab_exiting = False
@@ -63,9 +66,7 @@ class LabApp(tk.Tk):
         self.pending_telemetry = None
         self.telemetry_packet_times = deque(maxlen=200)
         self.last_dsp_md5: str | None = None
-        self.last_lab_guid: str | None = None
-        self.last_lab_sign: str | None = None
-        self.last_lab_guid_marker: int | None = None
+        self.projects = ProjectStore(LAB_DIR / "programs")
         self.video_stop = threading.Event()
         self.video_frames: queue.Queue = queue.Queue(maxsize=1)
         self.video_reader: threading.Thread | None = None
@@ -113,6 +114,7 @@ class LabApp(tk.Tk):
         self.rowconfigure(2, weight=1)
 
         top = ttk.LabelFrame(self, text="Lab Bridge", padding=8)
+        self.lab_controls = top
         top.grid(row=0, column=0, sticky="ew", padx=8, pady=8)
         top.columnconfigure(1, weight=1)
 
@@ -126,7 +128,8 @@ class LabApp(tk.Tk):
         ttk.Label(top, text="Control UDP").grid(row=1, column=0, sticky="w")
         ttk.Spinbox(top, from_=1024, to=65535, textvariable=self.control_port_var, width=8).grid(row=1, column=1, sticky="w", padx=4)
         ttk.Label(top, text="Telemetry UDP").grid(row=1, column=2, sticky="e")
-        ttk.Spinbox(top, from_=1024, to=65535, textvariable=self.telemetry_port_var, width=8).grid(row=1, column=3, sticky="w", padx=4)
+        self.telemetry_input = ttk.Spinbox(top, from_=1024, to=65535, textvariable=self.telemetry_port_var, width=8)
+        self.telemetry_input.grid(row=1, column=3, sticky="w", padx=4)
         ttk.Label(top, text="Local IP").grid(row=1, column=4, sticky="e")
         ttk.Entry(top, textvariable=self.local_ip_var, width=10).grid(row=1, column=5, sticky="w", padx=4)
         ttk.Checkbutton(top, text="Debug", variable=self.debug_var).grid(row=1, column=6, padx=4)
@@ -135,13 +138,21 @@ class LabApp(tk.Tk):
         self.program_combo = ttk.Combobox(
             top,
             textvariable=self.program_var,
+            postcommand=self.refresh_programs,
             values=(),
             state="readonly",
             width=22,
         )
-        self.program_combo.grid(row=2, column=1, columnspan=2, sticky="ew", padx=4, pady=(6, 0))
+        self.program_combo.grid(row=2, column=1, sticky="ew", padx=4, pady=(6, 0))
         self.program_combo.bind("<<ComboboxSelected>>", self.on_program_selected)
-        ttk.Button(top, text="Refresh", command=self.refresh_programs).grid(row=2, column=3, sticky="ew", padx=3, pady=(6, 0))
+        for col, (label, action) in enumerate((
+            ("New DSP", lambda: self.edit_project(new=True)), ("Edit", self.edit_project),
+            ("Delete", self.delete_project),
+        ), 2):
+            ttk.Button(top, text=label, command=action).grid(row=2, column=col, sticky="ew", padx=3, pady=(6, 0))
+        ttk.Button(top, text="Register Autonomous", command=self.register_program).grid(
+            row=2, column=5, columnspan=2, sticky="ew", padx=3, pady=(6, 0)
+        )
 
         ttk.Button(top, text="Connect", command=self.connect).grid(row=3, column=0, sticky="ew", pady=(6, 0))
         ttk.Button(top, text="Disconnect", command=self.disconnect).grid(row=3, column=1, sticky="ew", padx=3, pady=(6, 0))
@@ -159,9 +170,8 @@ class LabApp(tk.Tk):
         hint = ttk.Label(
             self,
             text=(
-                "Steps: 1) Search or enter Robot IP  2) Connect  "
-                "3) Enter Lab  4) select lab/*.dsp  5) Upload  "
-                "6) Start  7) Start Bridge."
+                "Python DSP: New DSP > Save > Connect > Register Autonomous.    "
+                "Registered bridge: Connect > press the robot button > Start Bridge."
             ),
             foreground="#555555",
         )
@@ -190,27 +200,118 @@ class LabApp(tk.Tk):
         self.refresh_programs()
 
     def refresh_programs(self) -> None:
-        LAB_DIR.mkdir(exist_ok=True)
-        dsp_names = sorted(path.name for path in LAB_DIR.glob("*.dsp"))
-        values = tuple(dsp_names)
+        values = tuple(name + ".dsp" for name in self.projects.names())
         self.program_combo.configure(values=values)
-        current = self.program_var.get()
-        if current in values:
+        if self.program_var.get() not in values:
+            self.program_var.set(values[0] if values else "")
+            self.last_dsp_md5 = None
+
+    def edit_project(self, new: bool = False) -> None:
+        selected = self.program_var.get()
+        if not new and not selected:
+            messagebox.showinfo("Edit", "Select a DSP or use New DSP first.")
             return
-        if DEFAULT_DSP_NAME in dsp_names:
-            self.program_var.set(DEFAULT_DSP_NAME)
-        elif dsp_names:
-            self.program_var.set(dsp_names[0])
-        else:
-            self.program_var.set("")
+        original = "" if new else selected[:-4]
+        try:
+            initial = 'print("Hello S1")\n' if new else read_project(self.projects.load(original))[1]
+        except Exception as exc:
+            messagebox.showerror("Edit", str(exc))
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("New DSP" if new else f"Edit {selected}")
+        dialog.transient(self)
+        dialog.columnconfigure(1, weight=1)
+        dialog.rowconfigure(2, weight=1)
+        name = tk.StringVar(dialog, value=original)
+        ttk.Label(dialog, text="Name").grid(row=0, column=0, padx=10, pady=10)
+        entry = ttk.Entry(dialog, textvariable=name)
+        entry.grid(row=0, column=1, sticky="ew")
+        ttk.Label(dialog, text="Python • def start() is optional   |   Save locally in lab/programs/").grid(
+            row=1, column=0, columnspan=3, sticky="w", padx=10)
+        editor = ScrolledText(dialog, width=80, height=23, font=("Consolas", 11), undo=True, wrap="none")
+        editor.grid(row=2, column=0, columnspan=3, sticky="nsew", padx=10, pady=8)
+        editor.insert("1.0", initial)
+        editor.bind("<Tab>", lambda event: editor.insert("insert", "    ") or "break")
+
+        def discard() -> bool:
+            return (name.get() == original and editor.get("1.0", "end-1c") == initial) or messagebox.askyesno(
+                "Unsaved changes", "Discard your changes?", parent=dialog, default=messagebox.NO)
+
+        def load_file() -> None:
+            path = filedialog.askopenfilename(parent=dialog, initialdir=LAB_DIR,
+                                              filetypes=[("Python or DSP", "*.py *.dsp")])
+            if not path or not discard():
+                return
+            try:
+                file = Path(path)
+                text = file.read_text(encoding="utf-8-sig")
+                source = read_project(text)[1] if file.suffix.lower() == ".dsp" else text
+            except Exception as exc:
+                messagebox.showerror("Import", str(exc), parent=dialog)
+                return
+            name.set(file.stem)
+            editor.delete("1.0", "end")
+            editor.insert("1.0", source)
+
+        def save(register: bool = False) -> None:
+            title = name.get().strip().removesuffix(".dsp")
+            try:
+                exists = self.projects.path(title).exists()
+                if exists and not messagebox.askyesno("Save", f"Overwrite local file {title}.dsp?",
+                                                       parent=dialog, default=messagebox.NO):
+                    return
+                self.projects.save(title, editor.get("1.0", "end-1c"), overwrite=exists)
+            except Exception as exc:
+                messagebox.showerror("Save", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+            self.refresh_programs()
+            self.program_var.set(title + ".dsp")
+            self.on_program_selected()
+            self.status_var.set(f"Saved {title}.dsp locally. Choose Upload or Register Autonomous.")
+            if register:
+                self.register_program()
+
+        def cancel() -> None:
+            if discard():
+                dialog.destroy()
+
+        ttk.Button(dialog, text="Import .py / .dsp", command=load_file).grid(row=0, column=2, padx=10)
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=3, column=0, columnspan=3, sticky="e", padx=8, pady=8)
+        ttk.Button(buttons, text="Cancel", command=cancel).pack(side="left", padx=3)
+        ttk.Button(buttons, text="Save", command=save).pack(side="left", padx=3)
+        register = ttk.Button(buttons, text="Save + Register Autonomous", command=lambda: save(True))
+        register.pack(side="left", padx=3)
+        if not self.robot or not self.robot.is_initialized:
+            register.state(["disabled"])
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.bind("<Control-s>", lambda event: save())
+        dialog.grab_set()
+        entry.focus_set()
+
+    def delete_project(self) -> None:
+        selected = self.program_var.get()
+        if not selected:
+            messagebox.showinfo("Delete", "Select a DSP first.")
+            return
+        if not messagebox.askyesno("Delete", f"Delete {selected} from this PC?\nThe robot will not be changed.",
+                                   default=messagebox.NO):
+            return
+        try:
+            self.projects.delete(selected[:-4])
+        except Exception as exc:
+            messagebox.showerror("Delete", str(exc))
+            return
+        self.refresh_programs()
+        self.on_program_selected()
+        self.status_var.set(f"Deleted {selected} locally.")
 
     def on_program_selected(self, _event=None) -> None:  # noqa: ANN001
         self.last_dsp_md5 = None
-        self.last_lab_guid = None
-        self.last_lab_sign = None
-        self.last_lab_guid_marker = None
-        self.upload_status_var.set(f"File: {self.program_var.get()} not uploaded")
-        self.status_var.set("Program changed. Upload before Start.")
+        selected = self.program_var.get()
+        self.upload_status_var.set(f"File: {selected} not uploaded" if selected else "No DSP selected")
+        self.status_var.set("Choose Upload or Register Autonomous." if selected else "Use New DSP to create a program.")
 
     def _build_control_panel(self, parent: ttk.Frame) -> ttk.LabelFrame:
         panel = ttk.LabelFrame(parent, text="Operation", padding=8)
@@ -309,11 +410,43 @@ class LabApp(tk.Tk):
         self.status_var.set(f"Found {len(values)} robot(s)" if values else "No robot found")
 
     def upload_program(self) -> None:
+        self._begin_upload(autonomous=False)
+
+    def register_program(self) -> None:
+        self._begin_upload(autonomous=True)
+
+    def _begin_upload(self, *, autonomous: bool) -> None:
+        if self.uploading:
+            return
         if self.robot is None or not self.robot.is_initialized:
             messagebox.showerror("Upload", "Connect to the robot before uploading the Lab program")
             return
-        self.status_var.set("Uploading Lab program...")
-        threading.Thread(target=self._upload_worker, daemon=True).start()
+        if self.program_starting or self.lab_exiting or self.bridge_starting or self.bridge is not None or self.program_running:
+            messagebox.showerror("Upload", "Finish the current operation and stop the bridge and program first.")
+            return
+        selected = self.program_var.get()
+        if not selected:
+            messagebox.showinfo("Program", "Select a DSP or use New DSP first.")
+            return
+        try:
+            dsp = self.projects.load(selected[:-4])
+        except Exception as exc:
+            messagebox.showerror("Upload", str(exc))
+            return
+        if autonomous and not messagebox.askyesno(
+            "Register Autonomous",
+            f"Replace the autonomous program on {self.robot.robot_ip} with {selected}?\n"
+            "The program will not start automatically.",
+            default=messagebox.NO,
+        ):
+            return
+        self.uploading = True
+        self.last_dsp_md5 = None
+        self.upload_status_var.set(f"Uploading {selected}...")
+        self.status_var.set("Registering autonomous program..." if autonomous else "Uploading Lab program...")
+        for widget in self.lab_controls.winfo_children():
+            widget.state(["disabled"])
+        threading.Thread(target=self._upload_worker, args=(autonomous, dsp), daemon=True).start()
 
     def enter_lab(self) -> None:
         if self.robot is None or not self.robot.is_initialized:
@@ -328,19 +461,35 @@ class LabApp(tk.Tk):
         self.status_var.set("Lab state command sent")
         self.log("[lab] enter command sent: cmd=0x3f/0x04 payload=020302")
 
-    def _upload_worker(self) -> None:
+    def _upload_worker(self, autonomous: bool, dsp: str) -> None:
         try:
             if self.robot is None or not self.robot.is_initialized:
                 raise RuntimeError("Connect to the robot before uploading the Lab program")
-            digest = self.robot.upload_lab_bridge()
-            self.last_dsp_md5 = digest
+            digest = self.robot.upload_python_project(dsp, autonomous=autonomous)
         except Exception as exc:
-            self.after(0, lambda: messagebox.showerror("Upload", str(exc)))
-            self.after(0, lambda: self.status_var.set("Upload failed"))
+            self.after(0, self._upload_finished, autonomous, None, str(exc))
             return
-        self.after(0, lambda: self.status_var.set("Lab program uploaded. Press Start."))
-        self.after(0, lambda: self.upload_status_var.set(f"File: LAB-SDK bridge, md5={digest}"))
-        self.after(0, lambda: self.log(f"[upload] LAB-SDK Robot.upload_lab_bridge md5={digest}"))
+        self.after(0, self._upload_finished, autonomous, digest, "")
+
+    def _upload_finished(self, autonomous: bool, digest: str | None, error: str) -> None:
+        self.uploading = False
+        for widget in self.lab_controls.winfo_children():
+            widget.state(["!disabled"])
+        self.telemetry_input.state(["disabled"])
+        if not digest:
+            status = "Registration unconfirmed" if autonomous else "Upload failed"
+            self.status_var.set(status)
+            self.upload_status_var.set(status)
+            self.log(f"[upload] {status}: {error}")
+            messagebox.showerror(status, error)
+            return
+        if autonomous:
+            self.status_var.set(f"Registration acknowledged: {self.program_var.get()}. Press the robot button.")
+        else:
+            self.last_dsp_md5 = digest
+            self.status_var.set("Lab program uploaded. Press Start.")
+        self.upload_status_var.set(f"{self.program_var.get()}, md5={digest}")
+        self.log(f"[upload] {self.program_var.get()} {self.status_var.get()} md5={digest}")
 
     def start_lab_program(self) -> None:
         if self.robot is None or not self.robot.is_initialized:
@@ -433,6 +582,13 @@ class LabApp(tk.Tk):
     def connect(self) -> None:
         if self.connecting or (self.robot is not None and self.robot.is_initialized):
             return
+        try:
+            port = self.telemetry_port_var.get()
+            if not 1024 <= port <= 65535:
+                raise ValueError
+        except (ValueError, tk.TclError):
+            messagebox.showerror("Telemetry UDP", "Enter a port number from 1024 to 65535.")
+            return
         settings = {
             "appid": self.appid_var.get(),
             "robot_ip": self.robot_ip_var.get().strip(),
@@ -442,6 +598,7 @@ class LabApp(tk.Tk):
             "debug": self.debug_var.get(),
         }
         self.connecting = True
+        self.telemetry_input.state(["disabled"])
         self.status_var.set("Connecting...")
         threading.Thread(
             target=self._connect_worker,
@@ -487,11 +644,12 @@ class LabApp(tk.Tk):
         self._start_video_reader(lab_robot)
         if lab_robot.ip:
             self.robot_ip_var.set(lab_robot.ip)
-        self.status_var.set("Connected. Enter Lab, upload, then start the Lab program.")
+        self.status_var.set("Connected. Register the selected program or use Enter Lab > Upload > Start.")
         self.log("[connect] robot connection established")
 
     def _connect_failed(self, message: str) -> None:
         self.connecting = False
+        self.telemetry_input.state(["!disabled"])
         messagebox.showerror("Connect", message)
         self.status_var.set("Disconnected")
 
@@ -511,16 +669,20 @@ class LabApp(tk.Tk):
                 self.log(f"[disconnect] {exc}")
         self.robot = None
         self.program_running = False
+        self.telemetry_input.state(["!disabled"])
+        self.last_dsp_md5 = None
         self.status_var.set("Disconnected")
 
     def start_bridge(self) -> None:
         if self.robot is None or not self.robot.is_initialized:
             messagebox.showerror("Start Bridge", "Connect and start the Lab program first")
             return
-        if not self.program_running:
-            messagebox.showerror("Start Bridge", "Start the Lab program before starting the Host bridge")
-            return
         if self.bridge_starting or self.bridge is not None:
+            return
+        try:
+            check_telemetry_port(self.robot.config.telemetry_port)
+        except RuntimeError as exc:
+            messagebox.showerror("Start Bridge", str(exc))
             return
         self.bridge_starting = True
         self.status_var.set("Starting Host bridge...")
@@ -530,7 +692,7 @@ class LabApp(tk.Tk):
         try:
             if self.robot is None:
                 raise RuntimeError("Robot is not connected")
-            self.robot.start_lab_bridge()
+            self.robot.start_lab_bridge(externally_started=not self.program_running)
             bridge = self.robot.bridge
         except Exception as exc:
             message = str(exc)
@@ -836,6 +998,9 @@ class LabApp(tk.Tk):
         self.video_job = self.after(15, self._poll_video)
 
     def on_close(self) -> None:
+        if self.uploading:
+            messagebox.showinfo("Upload", "Wait for the transfer to finish before closing.")
+            return
         if self.closing:
             return
         self.closing = True
@@ -857,7 +1022,7 @@ def main() -> int:
     parser.add_argument("--appid", default="b6359877")
     parser.add_argument("--local-ip", default="0.0.0.0")
     parser.add_argument("--control-port", type=int, default=lab_gui.DEFAULT_CONTROL_PORT)
-    parser.add_argument("--telemetry-port", type=int, default=lab_gui.DEFAULT_TELEMETRY_PORT)
+    parser.add_argument("--telemetry-port", type=int, default=42024)
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
     app = LabApp(args)
